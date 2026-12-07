@@ -17,7 +17,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet & File Shelf Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.3.1.0")]
 
 namespace MochiNotch
 {
@@ -191,10 +191,97 @@ namespace MochiNotch
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool CloseHandle(IntPtr hObject);
 
+        // ---- Reliable global media keys (Spotify, YouTube/Chrome/Edge, VLC, etc.) ----
+        public const uint INPUT_KEYBOARD = 1;
+        public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+        public const int WM_APPCOMMAND = 0x0319;
+        public const int APPCOMMAND_MEDIA_NEXTTRACK = 11;
+        public const int APPCOMMAND_MEDIA_PREVIOUSTRACK = 12;
+        public const int APPCOMMAND_MEDIA_PLAY_PAUSE = 14;
+        public const int APPCOMMAND_VOLUME_DOWN = 9;
+        public const int APPCOMMAND_VOLUME_UP = 10;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct KEYBDINPUT
+        {
+            public ushort wVk;
+            public ushort wScan;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MOUSEINPUT
+        {
+            public int dx;
+            public int dy;
+            public uint mouseData;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        public struct InputUnion
+        {
+            [FieldOffset(0)] public MOUSEINPUT mi;
+            [FieldOffset(0)] public KEYBDINPUT ki;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct INPUT
+        {
+            public uint type;
+            public InputUnion U;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        [DllImport("user32.dll")]
+        public static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
+
         public static void TapKey(byte vk)
         {
-            keybd_event(vk, 0, 0, UIntPtr.Zero);
-            keybd_event(vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            TapKey(vk, IntPtr.Zero);
+        }
+
+        public static void TapKey(byte vk, IntPtr ownerHwnd)
+        {
+            ushort scan = (ushort)MapVirtualKey(vk, 0);
+            INPUT[] inputs = new INPUT[2];
+            inputs[0].type = INPUT_KEYBOARD;
+            inputs[0].U.ki = new KEYBDINPUT { wVk = vk, wScan = scan, dwFlags = KEYEVENTF_EXTENDEDKEY, time = 0, dwExtraInfo = IntPtr.Zero };
+            inputs[1].type = INPUT_KEYBOARD;
+            inputs[1].U.ki = new KEYBDINPUT { wVk = vk, wScan = scan, dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, time = 0, dwExtraInfo = IntPtr.Zero };
+
+            uint sent = SendInput(2, inputs, Marshal.SizeOf(typeof(INPUT)));
+            if (sent == 2) return;
+
+            // Fallback: WM_APPCOMMAND bubbles via DefWindowProc to the shell hook,
+            // which routes it to the active media session (Spotify / browser / etc.)
+            int cmd = 0;
+            switch (vk)
+            {
+                case VK_MEDIA_NEXT_TRACK: cmd = APPCOMMAND_MEDIA_NEXTTRACK; break;
+                case VK_MEDIA_PREV_TRACK: cmd = APPCOMMAND_MEDIA_PREVIOUSTRACK; break;
+                case VK_MEDIA_PLAY_PAUSE: cmd = APPCOMMAND_MEDIA_PLAY_PAUSE; break;
+                case VK_VOLUME_DOWN: cmd = APPCOMMAND_VOLUME_DOWN; break;
+                case VK_VOLUME_UP: cmd = APPCOMMAND_VOLUME_UP; break;
+            }
+            if (cmd != 0 && ownerHwnd != IntPtr.Zero)
+            {
+                SendMessage(ownerHwnd, WM_APPCOMMAND, ownerHwnd, (IntPtr)(cmd << 16));
+            }
+            else
+            {
+                keybd_event(vk, (byte)scan, KEYEVENTF_EXTENDEDKEY, UIntPtr.Zero);
+                keybd_event(vk, (byte)scan, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, UIntPtr.Zero);
+            }
         }
     }
 
@@ -1051,26 +1138,26 @@ namespace MochiNotch
                     }
                     break;
                 case "media_prev":
-                    NativeMethods.TapKey(NativeMethods.VK_MEDIA_PREV_TRACK);
+                    NativeMethods.TapKey(NativeMethods.VK_MEDIA_PREV_TRACK, Handle);
                     SetSpeech("Putar lagu sebelumnya~ ♪");
                     break;
                 case "media_play":
-                    NativeMethods.TapKey(NativeMethods.VK_MEDIA_PLAY_PAUSE);
+                    NativeMethods.TapKey(NativeMethods.VK_MEDIA_PLAY_PAUSE, Handle);
                     musicDancing = true;
                     TriggerPetBounce(0.25f);
                     SetSpeech("Asyik! Musik jalan terus~ ♫");
                     break;
                 case "media_next":
-                    NativeMethods.TapKey(NativeMethods.VK_MEDIA_NEXT_TRACK);
+                    NativeMethods.TapKey(NativeMethods.VK_MEDIA_NEXT_TRACK, Handle);
                     SetSpeech("Lanjut lagu berikutnya~ ♪");
                     break;
                 case "vol_down":
-                    NativeMethods.TapKey(NativeMethods.VK_VOLUME_DOWN);
+                    NativeMethods.TapKey(NativeMethods.VK_VOLUME_DOWN, Handle);
                     TriggerPetBounce(0.14f);
                     SetSpeech("Volume dikecilkan~ ♪ (-)");
                     break;
                 case "vol_up":
-                    NativeMethods.TapKey(NativeMethods.VK_VOLUME_UP);
+                    NativeMethods.TapKey(NativeMethods.VK_VOLUME_UP, Handle);
                     TriggerPetBounce(0.14f);
                     SetSpeech("Volume dibesarkan~ ♫ (+)");
                     break;
