@@ -7,7 +7,9 @@ using System.Drawing.Text;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
+using System.Windows.Automation;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
@@ -22,6 +24,10 @@ namespace MochiNotch
         public const int WS_EX_LAYERED = 0x00080000;
         public const int WS_EX_TOPMOST = 0x00000008;
         public const int WS_EX_TOOLWINDOW = 0x00000080;
+        public const int WS_EX_TRANSPARENT = 0x00000020;
+        public const int GWL_EXSTYLE = -20;
+        public const int DWMWA_CLOAKED = 14;
+        public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
         public const int ULW_ALPHA = 0x00000002;
         public const byte AC_SRC_OVER = 0x00;
@@ -50,6 +56,17 @@ namespace MochiNotch
             public int cy;
             public SIZE(int cx, int cy) { this.cx = cx; this.cy = cy; }
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [StructLayout(LayoutKind.Sequential, Pack = 1)]
         public struct BLENDFUNCTION
@@ -136,6 +153,39 @@ namespace MochiNotch
         [DllImport("user32.dll")]
         public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 
+        [DllImport("user32.dll")]
+        public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint processAccess, bool bInheritHandle, uint processId);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        public static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
         public static void TapKey(byte vk)
         {
             keybd_event(vk, 0, 0, UIntPtr.Zero);
@@ -204,6 +254,30 @@ namespace MochiNotch
         private float curW, curH;
         private float velW, velH;
         private float expandBlend = 0f;
+        private bool isSurfaceCleared = false;
+
+        // Browser Tab Auto-Hide state
+        // Modes: 0 = Auto (Touch or >=5 tabs), 1 = >=3 tabs, 2 = >=5 tabs, 3 = >=8 tabs, 4 = Touch Notch Only, -1 = Off
+        private volatile int browserHideMode = 0;
+        private volatile bool detectedBrowserAutoHide = false;
+        private volatile int detectedBrowserTabCount = 0;
+        private volatile int monTopScreen = 0;
+        private volatile int notchScreenCenterX = 0;
+        private volatile int notchCompactLeft = 0;
+        private volatile int notchCompactRight = 0;
+        private volatile IntPtr cachedSelfHwnd = IntPtr.Zero;
+        private volatile bool scannerStopping = false;
+        private bool wasBrowserTucked = false;
+        private Thread browserScannerThread;
+
+        private static readonly HashSet<string> KnownBrowserProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "chrome", "msedge", "brave", "firefox", "opera", "vivaldi", "arc", "zen",
+            "floorp", "waterfox", "librewolf", "thorium", "chromium", "whale", "yandex",
+            "maxthon", "iridium", "centbrowser", "slimjet", "palemoon", "seamonkey",
+            "duckduckgo", "sidekick", "epic", "dragon", "iron", "comet", "supermium",
+            "mercury", "mullvadbrowser", "tor"
+        };
 
         // Mascots & Themes
         private int mascotIndex = 0; // 0: Cat, 1: Bunny, 2: Bear, 3: Frog
@@ -379,6 +453,7 @@ namespace MochiNotch
 
             SampleSystemStats();
             UpdateTimeGreeting();
+            StartBrowserTabScanner();
 
             frameTimer = new System.Windows.Forms.Timer();
             frameTimer.Interval = 16; // ~60 FPS smooth spring & eye tracking
@@ -429,6 +504,10 @@ namespace MochiNotch
             if (targetLeft > maxLeft) targetLeft = maxLeft;
 
             Bounds = new Rectangle(targetLeft, bounds.Top, canvasW, canvasH);
+            monTopScreen = bounds.Top;
+            notchScreenCenterX = targetLeft + canvasW / 2;
+            notchCompactLeft = notchScreenCenterX - PxI(124);
+            notchCompactRight = notchScreenCenterX + PxI(124);
         }
 
         private ContextMenuStrip BuildContextMenu()
@@ -476,6 +555,35 @@ namespace MochiNotch
                 themeMenu.DropDownItems.Add(sub);
             }
             menu.Items.Add(themeMenu);
+
+            ToolStripMenuItem browserMenu = new ToolStripMenuItem("• Auto-Hide Saat Banyak Tab Browser");
+            string[] modeNames =
+            {
+                "Otomatis (Tab Menyentuh Notch / >= 5 Tab)",
+                "Sensitif (Mulai >= 3 Tab)",
+                "Sedang (Mulai >= 5 Tab)",
+                "Banyak (Mulai >= 8 Tab)",
+                "Hanya Saat Tab Menyentuh Area Notch",
+                "Matikan Auto-Hide Browser"
+            };
+            int[] modeValues = { 0, 1, 2, 3, 4, -1 };
+            List<ToolStripMenuItem> modeItems = new List<ToolStripMenuItem>();
+            for (int i = 0; i < modeNames.Length; i++)
+            {
+                int mVal = modeValues[i];
+                ToolStripMenuItem mItem = new ToolStripMenuItem(modeNames[i]);
+                mItem.Checked = (browserHideMode == mVal);
+                mItem.Click += (s, e) =>
+                {
+                    browserHideMode = mVal;
+                    if (mVal == -1) detectedBrowserAutoHide = false;
+                    foreach (ToolStripMenuItem it in modeItems) it.Checked = false;
+                    mItem.Checked = true;
+                };
+                modeItems.Add(mItem);
+                browserMenu.DropDownItems.Add(mItem);
+            }
+            menu.Items.Add(browserMenu);
 
             ToolStripMenuItem posMenu = new ToolStripMenuItem("• Posisi & Layar");
             ToolStripMenuItem resetPos = new ToolStripMenuItem("Reset ke Tengah Atas");
@@ -845,6 +953,9 @@ namespace MochiNotch
         {
             if (isHiddenToTray) return;
 
+            if (IsHandleCreated && cachedSelfHwnd == IntPtr.Zero)
+                cachedSelfHwnd = Handle;
+
             const float dt = 0.016f;
             animTime += dt;
 
@@ -852,17 +963,55 @@ namespace MochiNotch
             Point screenMouse = Cursor.Position;
             Point clientMouse = PointToClient(screenMouse);
             bool insideBounds = IsPointInsideNotch(clientMouse.X, clientMouse.Y);
-            if (!insideBounds && isHovering) isHovering = false;
-            else if (insideBounds && !isHovering) { isHovering = true; idleSeconds = 0f; }
+
+            // Effective Browser Tab Auto-Hide (active when browser at top has many tabs & notch is not pinned/expanded)
+            bool effectiveBrowserHide = (browserHideMode >= 0) && detectedBrowserAutoHide && !isExpanded && !isPinned;
+
+            // Summon shortcut while auto-hidden for browser tabs: hold Alt + move cursor to top-center!
+            if (effectiveBrowserHide && ((ModifierKeys & Keys.Alt) == Keys.Alt))
+            {
+                if (Math.Abs(screenMouse.X - notchScreenCenterX) < Px(135) && screenMouse.Y <= monTopScreen + Px(30))
+                {
+                    isExpanded = true;
+                    effectiveBrowserHide = false;
+                    wasBrowserTucked = false;
+                    isSurfaceCleared = false;
+                    TriggerPetBounce(0.32f);
+                    SetSpeech("Cilukba! Panggil aku kapan aja pakai Alt / Tray~ (^ω^) ♥");
+                }
+            }
+
+            if (effectiveBrowserHide)
+            {
+                isHovering = false;
+                wasBrowserTucked = true;
+            }
+            else
+            {
+                if (wasBrowserTucked)
+                {
+                    wasBrowserTucked = false;
+                    isSurfaceCleared = false;
+                    TriggerPetBounce(0.28f);
+                    SetSpeech("Cilukba! Tab browser sudah lega, aku muncul lagi~ (^ω^) ♥");
+                }
+                if (!insideBounds && isHovering) isHovering = false;
+                else if (insideBounds && !isHovering) { isHovering = true; idleSeconds = 0f; }
+            }
 
             if (!isHovering && !isExpanded)
                 idleSeconds += dt;
 
-            // Hold Ctrl while hovering collapsed notch -> tuck up to 6px so top screen tabs underneath can be clicked!
-            bool ctrlDodge = !isExpanded && insideBounds && ((ModifierKeys & Keys.Control) == Keys.Control);
+            // Hold Ctrl while hovering collapsed notch -> tuck up to 5px so top screen tabs underneath can be clicked!
+            bool ctrlDodge = !effectiveBrowserHide && !isExpanded && insideBounds && ((ModifierKeys & Keys.Control) == Keys.Control);
 
             float targetW, targetH;
-            if (ctrlDodge)
+            if (effectiveBrowserHide)
+            {
+                targetW = Px(140);
+                targetH = 0f;
+            }
+            else if (ctrlDodge)
             {
                 targetW = Px(160);
                 targetH = Px(5);
@@ -932,7 +1081,7 @@ namespace MochiNotch
             }
 
             // Sleepy 'zZz' particle every ~1.8s if very idle
-            if (!isExpanded && !pomoRunning && idleSeconds > 45f && rng.NextDouble() < 0.014)
+            if (!effectiveBrowserHide && !isExpanded && !pomoRunning && idleSeconds > 45f && rng.NextDouble() < 0.014)
             {
                 float petX = canvasW * 0.5f - curW * 0.5f + Px(36);
                 particles.Add(new FloatingParticle
@@ -978,7 +1127,7 @@ namespace MochiNotch
                 SampleSystemStats();
             }
 
-            RenderLayeredNotch(clientMouse);
+            RenderLayeredNotch(clientMouse, effectiveBrowserHide);
         }
 
         private void SampleSystemStats()
@@ -1067,9 +1216,26 @@ namespace MochiNotch
             return p;
         }
 
-        private void RenderLayeredNotch(Point clientMouse)
+        private void RenderLayeredNotch(Point clientMouse, bool effectiveBrowserHide)
         {
             hitZones.Clear();
+
+            // When completely tucked for many browser tabs, make 100% of pixels alpha=0 so even y=0 is click-through!
+            if (effectiveBrowserHide && curH <= Px(2.2f))
+            {
+                if (!isSurfaceCleared)
+                {
+                    using (Graphics g = Graphics.FromImage(surfaceBmp))
+                    {
+                        g.Clear(Color.Transparent);
+                    }
+                    PushBitmapToLayeredWindow(surfaceBmp);
+                    isSurfaceCleared = true;
+                }
+                return;
+            }
+            isSurfaceCleared = false;
+
             NotchTheme th = themes[themeIndex];
             float cx = canvasW * 0.5f;
             float w = Math.Max(Px(80), Math.Min(canvasW - Px(34), curW));
@@ -2080,8 +2246,263 @@ namespace MochiNotch
             }
         }
 
+        private void StartBrowserTabScanner()
+        {
+            browserScannerThread = new Thread(BrowserTabScannerLoop);
+            browserScannerThread.IsBackground = true;
+            browserScannerThread.SetApartmentState(ApartmentState.MTA);
+            browserScannerThread.Start();
+        }
+
+        private void BrowserTabScannerLoop()
+        {
+            int clearDebounceTicks = 0;
+            while (!scannerStopping)
+            {
+                try
+                {
+                    int mode = browserHideMode;
+                    if (mode < 0 || isHiddenToTray)
+                    {
+                        detectedBrowserAutoHide = false;
+                        detectedBrowserTabCount = 0;
+                        Thread.Sleep(550);
+                        continue;
+                    }
+
+                    IntPtr selfHwnd = cachedSelfHwnd;
+                    int centerX = notchScreenCenterX;
+                    int topY = monTopScreen;
+                    int leftEdge = notchCompactLeft - PxI(38);  // +38px left buffer for '+' New Tab button!
+                    int rightEdge = notchCompactRight + PxI(24);
+
+                    IntPtr browserHwnd = FindFrontmostBrowserAtTop(selfHwnd, centerX, topY);
+                    bool shouldHideNow = false;
+                    int tabCount = 0;
+
+                    if (browserHwnd != IntPtr.Zero)
+                    {
+                        bool overlapsNotch = false;
+                        bool anyTabBounds = false;
+                        InspectBrowserTopTabs(browserHwnd, topY, leftEdge, rightEdge, out tabCount, out overlapsNotch, out anyTabBounds);
+                        detectedBrowserTabCount = tabCount;
+
+                        if (mode == 0) // Smart Auto: tabs reach notch OR >= 5 tabs
+                            shouldHideNow = overlapsNotch || (tabCount >= 5);
+                        else if (mode == 1) // Sensitive: >= 3 tabs
+                            shouldHideNow = overlapsNotch || (tabCount >= 3);
+                        else if (mode == 2) // Medium: >= 5 tabs
+                            shouldHideNow = overlapsNotch || (tabCount >= 5);
+                        else if (mode == 3) // Many: >= 8 tabs
+                            shouldHideNow = overlapsNotch || (tabCount >= 8);
+                        else if (mode == 4) // Only when tabs physically reach notch
+                            shouldHideNow = overlapsNotch || (!anyTabBounds && tabCount >= 6);
+                    }
+                    else
+                    {
+                        detectedBrowserTabCount = 0;
+                    }
+
+                    if (shouldHideNow)
+                    {
+                        clearDebounceTicks = 0;
+                        detectedBrowserAutoHide = true;
+                    }
+                    else
+                    {
+                        if (detectedBrowserAutoHide)
+                        {
+                            clearDebounceTicks++;
+                            if (clearDebounceTicks >= 2)
+                            {
+                                detectedBrowserAutoHide = false;
+                                clearDebounceTicks = 0;
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    // Ignore transient Win32 / UIA errors when windows close mid-enumeration
+                }
+
+                Thread.Sleep(420);
+            }
+        }
+
+        private IntPtr FindFrontmostBrowserAtTop(IntPtr selfHwnd, int probeX, int monTop)
+        {
+            IntPtr foundBrowser = IntPtr.Zero;
+            int probeY = monTop + PxI(18);
+            int maxTopAllowed = monTop + PxI(24);
+            StringBuilder clsBuf = new StringBuilder(128);
+
+            NativeMethods.EnumWindows((hWnd, lParam) =>
+            {
+                if (hWnd == IntPtr.Zero || hWnd == selfHwnd) return true;
+                if (!NativeMethods.IsWindowVisible(hWnd) || NativeMethods.IsIconic(hWnd)) return true;
+
+                int cloaked = 0;
+                if (NativeMethods.DwmGetWindowAttribute(hWnd, NativeMethods.DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0)
+                    return true;
+
+                int exStyle = NativeMethods.GetWindowLong(hWnd, NativeMethods.GWL_EXSTYLE);
+                if ((exStyle & NativeMethods.WS_EX_TRANSPARENT) != 0 || (exStyle & NativeMethods.WS_EX_TOOLWINDOW) != 0)
+                    return true;
+
+                NativeMethods.RECT wr;
+                if (!NativeMethods.GetWindowRect(hWnd, out wr)) return true;
+                if ((wr.Right - wr.Left) < 240 || (wr.Bottom - wr.Top) < 140) return true;
+
+                clsBuf.Length = 0;
+                NativeMethods.GetClassName(hWnd, clsBuf, clsBuf.Capacity);
+                string cls = clsBuf.ToString();
+                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd")
+                    return true;
+
+                // Check if this visible normal window covers the top-center notch zone
+                if (probeX >= wr.Left && probeX <= wr.Right && probeY >= wr.Top && probeY <= wr.Bottom)
+                {
+                    if (wr.Top <= maxTopAllowed && IsBrowserWindow(hWnd, cls))
+                    {
+                        foundBrowser = hWnd;
+                    }
+                    // Stop walking Z-order: this is the frontmost window at the notch position
+                    return false;
+                }
+
+                return true;
+            }, IntPtr.Zero);
+
+            return foundBrowser;
+        }
+
+        private static bool IsBrowserWindow(IntPtr hWnd, string className)
+        {
+            if (className == "MozillaWindowClass")
+                return true;
+
+            uint pid;
+            NativeMethods.GetWindowThreadProcessId(hWnd, out pid);
+            if (pid == 0) return false;
+
+            IntPtr hProc = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc == IntPtr.Zero) return false;
+
+            try
+            {
+                StringBuilder exeBuf = new StringBuilder(512);
+                int size = exeBuf.Capacity;
+                if (NativeMethods.QueryFullProcessImageName(hProc, 0, exeBuf, ref size))
+                {
+                    string procName = Path.GetFileNameWithoutExtension(exeBuf.ToString());
+                    return !string.IsNullOrEmpty(procName) && KnownBrowserProcesses.Contains(procName);
+                }
+            }
+            finally
+            {
+                NativeMethods.CloseHandle(hProc);
+            }
+
+            return false;
+        }
+
+        private void InspectBrowserTopTabs(
+            IntPtr browserHwnd, int monTop, int overlapLeft, int overlapRight,
+            out int tabCount, out bool overlapsNotch, out bool anyTabBounds)
+        {
+            tabCount = 0;
+            overlapsNotch = false;
+            anyTabBounds = false;
+
+            AutomationElement root = AutomationElement.FromHandle(browserHwnd);
+            if (root == null) return;
+
+            int budget = 320;
+            WalkTopBrowserChrome(root, 0, ref budget, monTop, overlapLeft, overlapRight,
+                ref tabCount, ref overlapsNotch, ref anyTabBounds);
+        }
+
+        private void WalkTopBrowserChrome(
+            AutomationElement el, int depth, ref int budget,
+            int monTop, int overlapLeft, int overlapRight,
+            ref int tabCount, ref bool overlapsNotch, ref bool anyTabBounds)
+        {
+            if (el == null || depth > 12 || budget <= 0) return;
+
+            TreeWalker walker = TreeWalker.ControlViewWalker;
+            AutomationElement child = null;
+            try
+            {
+                child = walker.GetFirstChild(el);
+            }
+            catch
+            {
+                return;
+            }
+
+            float maxChromeTop = monTop + Px(110);
+            float maxTabTop = monTop + Px(82);
+            float maxTabHeight = Px(74);
+
+            while (child != null && budget > 0)
+            {
+                budget--;
+                try
+                {
+                    ControlType ct = child.Current.ControlType;
+                    if (ct != ControlType.Document)
+                    {
+                        System.Windows.Rect r = child.Current.BoundingRectangle;
+                        bool hasRect = !r.IsEmpty &&
+                                       !double.IsNaN(r.Left) && !double.IsInfinity(r.Left) &&
+                                       (r.Width > 1.0 || r.Height > 1.0);
+
+                        if (!hasRect || r.Top <= maxChromeTop)
+                        {
+                            if (ct == ControlType.TabItem)
+                            {
+                                // Count only horizontal top-bar tabs (ignores vertical sidebar tabs lower down)
+                                if (!hasRect || (r.Top <= maxTabTop && r.Height <= maxTabHeight))
+                                {
+                                    tabCount++;
+                                    if (hasRect)
+                                    {
+                                        anyTabBounds = true;
+                                        if (r.Right >= overlapLeft && r.Left <= overlapRight)
+                                        {
+                                            overlapsNotch = true;
+                                        }
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                WalkTopBrowserChrome(child, depth + 1, ref budget, monTop, overlapLeft, overlapRight,
+                                    ref tabCount, ref overlapsNotch, ref anyTabBounds);
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    // Skip stale child node
+                }
+
+                try
+                {
+                    child = walker.GetNextSibling(child);
+                }
+                catch
+                {
+                    break;
+                }
+            }
+        }
+
         protected override void Dispose(bool disposing)
         {
+            scannerStopping = true;
             if (disposing)
             {
                 if (frameTimer != null) frameTimer.Dispose();
