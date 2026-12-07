@@ -1,0 +1,1852 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+
+[assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
+[assembly: AssemblyDescription("Cute Dynamic Island & Kawaii Pet Notch Widget for Windows")]
+[assembly: AssemblyProduct("MochiNotch")]
+[assembly: AssemblyVersion("1.0.0.0")]
+
+namespace MochiNotch
+{
+    internal static class NativeMethods
+    {
+        public const int WS_EX_LAYERED = 0x00080000;
+        public const int WS_EX_TOPMOST = 0x00000008;
+        public const int WS_EX_TOOLWINDOW = 0x00000080;
+
+        public const int ULW_ALPHA = 0x00000002;
+        public const byte AC_SRC_OVER = 0x00;
+        public const byte AC_SRC_ALPHA = 0x01;
+
+        public const byte VK_VOLUME_MUTE = 0xAD;
+        public const byte VK_VOLUME_DOWN = 0xAE;
+        public const byte VK_VOLUME_UP = 0xAF;
+        public const byte VK_MEDIA_NEXT_TRACK = 0xB0;
+        public const byte VK_MEDIA_PREV_TRACK = 0xB1;
+        public const byte VK_MEDIA_PLAY_PAUSE = 0xB3;
+        public const uint KEYEVENTF_KEYUP = 0x0002;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT
+        {
+            public int X;
+            public int Y;
+            public POINT(int x, int y) { X = x; Y = y; }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SIZE
+        {
+            public int cx;
+            public int cy;
+            public SIZE(int cx, int cy) { this.cx = cx; this.cy = cy; }
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        public struct BLENDFUNCTION
+        {
+            public byte BlendOp;
+            public byte BlendFlags;
+            public byte SourceConstantAlpha;
+            public byte AlphaFormat;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct FILETIME
+        {
+            public uint dwLowDateTime;
+            public uint dwHighDateTime;
+            public ulong ToUInt64()
+            {
+                return ((ulong)dwHighDateTime << 32) | dwLowDateTime;
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+        public struct MEMORYSTATUSEX
+        {
+            public uint dwLength;
+            public uint dwMemoryLoad;
+            public ulong ullTotalPhys;
+            public ulong ullAvailPhys;
+            public ulong ullTotalPageFile;
+            public ulong ullAvailPageFile;
+            public ulong ullTotalVirtual;
+            public ulong ullAvailVirtual;
+            public ulong ullAvailExtendedVirtual;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SYSTEM_POWER_STATUS
+        {
+            public byte ACLineStatus;
+            public byte BatteryFlag;
+            public byte BatteryLifePercent;
+            public byte SystemStatusFlag;
+            public int BatteryLifeTime;
+            public int BatteryFullLifeTime;
+        }
+
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern bool UpdateLayeredWindow(
+            IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
+            IntPtr hdcSrc, ref POINT pptSrc, int crKey,
+            ref BLENDFUNCTION pblend, int dwFlags);
+
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern IntPtr CreateCompatibleDC(IntPtr hDC);
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern bool DeleteDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll", ExactSpelling = true)]
+        public static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern bool DeleteObject(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetSystemTimes(
+            out FILETIME lpIdleTime, out FILETIME lpKernelTime, out FILETIME lpUserTime);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+
+        [DllImport("kernel32.dll")]
+        public static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS sps);
+
+        [DllImport("user32.dll")]
+        public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+        public static void TapKey(byte vk)
+        {
+            keybd_event(vk, 0, 0, UIntPtr.Zero);
+            keybd_event(vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
+    }
+
+    internal sealed class NotchTheme
+    {
+        public string Name;
+        public Color BgTop;
+        public Color BgBottom;
+        public Color BorderGlow;
+        public Color Accent;
+        public Color AccentSoft;
+        public Color TextPrimary;
+        public Color TextSecondary;
+        public Color CardBg;
+        public Color CardHover;
+    }
+
+    internal sealed class FloatingParticle
+    {
+        public float X;
+        public float Y;
+        public float VX;
+        public float VY;
+        public float Life;
+        public float MaxLife;
+        public string Symbol;
+        public Color Color;
+        public float Size;
+    }
+
+    internal sealed class HitZone
+    {
+        public string Id;
+        public RectangleF Rect;
+        public HitZone(string id, RectangleF rect)
+        {
+            Id = id;
+            Rect = rect;
+        }
+    }
+
+    public sealed class MochiNotchForm : Form
+    {
+        // UI Scale
+        private readonly float S;
+        private readonly int canvasW;
+        private readonly int canvasH;
+        private Bitmap surfaceBmp;
+
+        // Positioning
+        private int screenIndex = 0;
+        private int horizontalOffset = 0;
+        private bool isDraggingNotch = false;
+        private int dragStartMouseX = 0;
+        private int dragStartOffset = 0;
+
+        // Notch spring state
+        private bool isExpanded = false;
+        private bool isHovering = false;
+        private bool isPinned = false;
+        private bool isHiddenToTray = false;
+        private float curW, curH;
+        private float velW, velH;
+        private float expandBlend = 0f;
+
+        // Mascots & Themes
+        private int mascotIndex = 0; // 0: Cat, 1: Bunny, 2: Bear, 3: Frog
+        private readonly string[] mascotNames = { "Mochi Cat", "Sakura Bunny", "Boba Bear", "Matcha Frog" };
+        private int themeIndex = 0;
+        private readonly NotchTheme[] themes;
+
+        // Tabs: 0 = Musik & Mood, 1 = Fokus Timer, 2 = Sistem PC
+        private int activeTab = 0;
+
+        // Cute Pet animation states
+        private float animTime = 0f;
+        private float blinkTimer = 3.2f;
+        private float blinkProgress = 0f; // >0 while blinking
+        private float happyTimer = 0f;    // >0 when petted/fed
+        private float snackAnimTimer = 0f;
+        private int snackType = 0;        // 0: Strawberry, 1: Dango
+        private float petSquash = 0f;     // spring bounce
+        private float petSquashVel = 0f;
+        private float idleSeconds = 0f;
+        private int affectionPoints = 15; // 0..100
+        private int affectionLevel = 1;
+        private string speechText = "Halo! Klik aku buat buka notch yaa~ ✨";
+        private float speechPop = 1f;
+        private readonly Random rng = new Random();
+        private readonly List<FloatingParticle> particles = new List<FloatingParticle>();
+
+        // Music Visualizer toggle
+        private bool musicDancing = true;
+        private float vinylAngle = 0f;
+
+        // Pomodoro Timer
+        private bool pomoRunning = false;
+        private int pomoTotalSec = 25 * 60;
+        private int pomoRemainSec = 25 * 60;
+        private string pomoLabel = "Fokus";
+        private DateTime lastPomoTick = DateTime.UtcNow;
+
+        // System Stats
+        private float cpuPercent = 12f;
+        private float ramPercent = 45f;
+        private float ramUsedGb = 7.2f;
+        private float ramTotalGb = 16.0f;
+        private int batteryPercent = 100;
+        private bool batteryCharging = true;
+        private bool hasBattery = false;
+        private ulong prevIdle = 0, prevKernel = 0, prevUser = 0;
+        private DateTime lastStatsSample = DateTime.MinValue;
+
+        // Hit testing inside expanded/compact UI
+        private readonly List<HitZone> hitZones = new List<HitZone>();
+        private string hoveredZoneId = null;
+        private PointF localMouse = PointF.Empty;
+
+        // Timers & Tray
+        private readonly System.Windows.Forms.Timer frameTimer;
+        private readonly NotifyIcon trayIcon;
+        private readonly ContextMenuStrip contextMenu;
+        private Icon appIcon;
+
+        private readonly string[] cuteQuotes = new string[]
+        {
+            "Semangat kerjanya hari ini yaa! ✨",
+            "Jangan lupa minum air putih dulu~ 💧",
+            "Istirahatin mata sebentar yuk! 🌸",
+            "Kamu hebat banget hari ini! 💕",
+            "Elus kepala aku kalau lagi pusing~ 🐾",
+            "Tarik napas pelan... hembuskan~ 🍃",
+            "Mau cemilan stroberi atau mochi? 🍓",
+            "Pelan-pelan aja, pasti beres kok! ⭐"
+        };
+
+        public MochiNotchForm()
+        {
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+            {
+                S = Math.Max(1.0f, g.DpiX / 96.0f);
+            }
+
+            canvasW = PxI(484);
+            canvasH = PxI(256);
+            surfaceBmp = new Bitmap(canvasW, canvasH, PixelFormat.Format32bppArgb);
+
+            themes = new NotchTheme[]
+            {
+                new NotchTheme
+                {
+                    Name = "Sakura Midnight",
+                    BgTop = Color.FromArgb(250, 17, 14, 24),
+                    BgBottom = Color.FromArgb(250, 29, 22, 40),
+                    BorderGlow = Color.FromArgb(175, 255, 143, 188),
+                    Accent = Color.FromArgb(255, 135, 183),
+                    AccentSoft = Color.FromArgb(65, 255, 135, 183),
+                    TextPrimary = Color.FromArgb(255, 246, 250),
+                    TextSecondary = Color.FromArgb(195, 175, 192),
+                    CardBg = Color.FromArgb(130, 255, 255, 255), // used with low alpha helper
+                    CardHover = Color.FromArgb(58, 255, 155, 198)
+                },
+                new NotchTheme
+                {
+                    Name = "Matcha Forest",
+                    BgTop = Color.FromArgb(250, 15, 22, 18),
+                    BgBottom = Color.FromArgb(250, 24, 36, 29),
+                    BorderGlow = Color.FromArgb(175, 140, 228, 170),
+                    Accent = Color.FromArgb(134, 226, 165),
+                    AccentSoft = Color.FromArgb(65, 134, 226, 165),
+                    TextPrimary = Color.FromArgb(244, 255, 248),
+                    TextSecondary = Color.FromArgb(170, 200, 180),
+                    CardBg = Color.FromArgb(28, 255, 255, 255),
+                    CardHover = Color.FromArgb(55, 134, 226, 165)
+                },
+                new NotchTheme
+                {
+                    Name = "Sky Cinnamoroll",
+                    BgTop = Color.FromArgb(250, 14, 20, 32),
+                    BgBottom = Color.FromArgb(250, 23, 34, 52),
+                    BorderGlow = Color.FromArgb(180, 137, 207, 245),
+                    Accent = Color.FromArgb(132, 206, 252),
+                    AccentSoft = Color.FromArgb(65, 132, 206, 252),
+                    TextPrimary = Color.FromArgb(245, 251, 255),
+                    TextSecondary = Color.FromArgb(172, 196, 218),
+                    CardBg = Color.FromArgb(28, 255, 255, 255),
+                    CardHover = Color.FromArgb(55, 132, 206, 252)
+                },
+                new NotchTheme
+                {
+                    Name = "Strawberry Milk",
+                    BgTop = Color.FromArgb(250, 255, 240, 246),
+                    BgBottom = Color.FromArgb(250, 255, 226, 238),
+                    BorderGlow = Color.FromArgb(210, 255, 138, 178),
+                    Accent = Color.FromArgb(238, 92, 145),
+                    AccentSoft = Color.FromArgb(55, 238, 92, 145),
+                    TextPrimary = Color.FromArgb(78, 38, 56),
+                    TextSecondary = Color.FromArgb(148, 92, 116),
+                    CardBg = Color.FromArgb(145, 255, 255, 255),
+                    CardHover = Color.FromArgb(65, 255, 130, 175)
+                }
+            };
+            themes[0].CardBg = Color.FromArgb(26, 255, 240, 248);
+
+            curW = Px(240);
+            curH = Px(38);
+
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            Text = "MochiNotch";
+
+            LoadCustomIcon();
+            PositionOnScreen();
+
+            contextMenu = BuildContextMenu();
+
+            trayIcon = new NotifyIcon();
+            trayIcon.Icon = appIcon ?? SystemIcons.Application;
+            trayIcon.Text = "MochiNotch - Notch Lucu Windows";
+            trayIcon.Visible = true;
+            trayIcon.ContextMenuStrip = contextMenu;
+            trayIcon.MouseClick += (s, e) =>
+            {
+                if (e.Button == MouseButtons.Left)
+                {
+                    if (isHiddenToTray)
+                    {
+                        isHiddenToTray = false;
+                        Show();
+                    }
+                    isExpanded = !isExpanded;
+                    TriggerPetBounce(0.28f);
+                }
+            };
+
+            SampleSystemStats();
+            UpdateTimeGreeting();
+
+            frameTimer = new System.Windows.Forms.Timer();
+            frameTimer.Interval = 16; // ~60 FPS smooth spring & eye tracking
+            frameTimer.Tick += OnFrameTick;
+            frameTimer.Start();
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= NativeMethods.WS_EX_LAYERED |
+                              NativeMethods.WS_EX_TOPMOST |
+                              NativeMethods.WS_EX_TOOLWINDOW;
+                return cp;
+            }
+        }
+
+        private float Px(float v) { return v * S; }
+        private int PxI(float v) { return (int)Math.Round(v * S); }
+
+        private void LoadCustomIcon()
+        {
+            try
+            {
+                appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            }
+            catch
+            {
+                appIcon = SystemIcons.Application;
+            }
+            if (appIcon != null)
+            {
+                Icon = appIcon;
+            }
+        }
+
+        private void PositionOnScreen()
+        {
+            Screen[] screens = Screen.AllScreens;
+            if (screenIndex < 0 || screenIndex >= screens.Length) screenIndex = 0;
+            Rectangle bounds = screens[screenIndex].Bounds;
+            int targetLeft = bounds.Left + (bounds.Width - canvasW) / 2 + horizontalOffset;
+            int minLeft = bounds.Left - canvasW / 4;
+            int maxLeft = bounds.Right - (canvasW * 3) / 4;
+            if (targetLeft < minLeft) targetLeft = minLeft;
+            if (targetLeft > maxLeft) targetLeft = maxLeft;
+
+            Bounds = new Rectangle(targetLeft, bounds.Top, canvasW, canvasH);
+        }
+
+        private ContextMenuStrip BuildContextMenu()
+        {
+            ContextMenuStrip menu = new ContextMenuStrip();
+
+            ToolStripMenuItem itemToggle = new ToolStripMenuItem("✨ Buka / Kecilkan Notch");
+            itemToggle.Click += (s, e) =>
+            {
+                isHiddenToTray = false;
+                Show();
+                isExpanded = !isExpanded;
+                TriggerPetBounce(0.28f);
+            };
+            menu.Items.Add(itemToggle);
+
+            ToolStripMenuItem itemPin = new ToolStripMenuItem("📌 Selalu Buka (Pin)");
+            itemPin.Click += (s, e) =>
+            {
+                isPinned = !isPinned;
+                itemPin.Checked = isPinned;
+                if (isPinned) isExpanded = true;
+            };
+            menu.Items.Add(itemPin);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem petMenu = new ToolStripMenuItem("🐾 Ganti Karakter Lucu");
+            string[] petLabels = { "🐱 Kucing Mochi", "🐰 Kelinci Sakura", "🐻 Beruang Boba", "🐸 Kodok Matcha" };
+            for (int i = 0; i < petLabels.Length; i++)
+            {
+                int idx = i;
+                ToolStripMenuItem sub = new ToolStripMenuItem(petLabels[i]);
+                sub.Click += (s, e) => SwitchMascot(idx);
+                petMenu.DropDownItems.Add(sub);
+            }
+            menu.Items.Add(petMenu);
+
+            ToolStripMenuItem themeMenu = new ToolStripMenuItem("🎨 Ganti Tema Warna");
+            for (int i = 0; i < themes.Length; i++)
+            {
+                int idx = i;
+                ToolStripMenuItem sub = new ToolStripMenuItem(themes[i].Name);
+                sub.Click += (s, e) => { themeIndex = idx; SpawnSparkles(6); };
+                themeMenu.DropDownItems.Add(sub);
+            }
+            menu.Items.Add(themeMenu);
+
+            ToolStripMenuItem posMenu = new ToolStripMenuItem("🖥️ Posisi & Layar");
+            ToolStripMenuItem resetPos = new ToolStripMenuItem("Reset ke Tengah Atas");
+            resetPos.Click += (s, e) => { horizontalOffset = 0; PositionOnScreen(); };
+            posMenu.DropDownItems.Add(resetPos);
+
+            ToolStripMenuItem nextMon = new ToolStripMenuItem("Pindah ke Monitor Berikutnya");
+            nextMon.Click += (s, e) =>
+            {
+                screenIndex = (screenIndex + 1) % Screen.AllScreens.Length;
+                PositionOnScreen();
+            };
+            posMenu.DropDownItems.Add(nextMon);
+            menu.Items.Add(posMenu);
+
+            ToolStripMenuItem hideItem = new ToolStripMenuItem("👻 Sembunyikan ke Tray (Klik Icon Tray utk Muncul)");
+            hideItem.Click += (s, e) =>
+            {
+                isHiddenToTray = !isHiddenToTray;
+                if (isHiddenToTray) Hide(); else Show();
+            };
+            menu.Items.Add(hideItem);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem exitItem = new ToolStripMenuItem("❌ Keluar (Exit)");
+            exitItem.Click += (s, e) =>
+            {
+                trayIcon.Visible = false;
+                Application.Exit();
+            };
+            menu.Items.Add(exitItem);
+
+            return menu;
+        }
+
+        private void UpdateTimeGreeting()
+        {
+            int hr = DateTime.Now.Hour;
+            if (hr >= 23 || hr < 4)
+                speechText = "Udah larut malam nih, jangan begadang terus yaa~ 🌙";
+            else if (hr < 11)
+                speechText = "Selamat pagi! Semangat mulai harinya yaa~ ☀️";
+            else if (hr < 15)
+                speechText = "Selamat siang! Jangan lupa makan siang & minum~ 🍱";
+            else if (hr < 19)
+                speechText = "Sore yang manis! Tetap semangat yaa~ 🌸";
+            else
+                speechText = "Selamat malam! Santai sejenak sambil denger musik yuk~ 🎵";
+        }
+
+        private void SwitchMascot(int newIndex)
+        {
+            mascotIndex = ((newIndex % 4) + 4) % 4;
+            TriggerPetBounce(0.38f);
+            happyTimer = 1.4f;
+            SpawnHearts(6);
+            string[] hellos =
+            {
+                "Meow~ Aku Mochi siap nemenin kamu! 🐾",
+                "Pyon~ Kelinci Sakura hadir membawa hoki! 🌸",
+                "Rawr lembut~ Boba Bear siap jagain layar! 🧋",
+                "Kero kero~ Matcha Frog bikin adem hatimu! 🍵"
+            };
+            SetSpeech(hellos[mascotIndex]);
+        }
+
+        private void SetSpeech(string text)
+        {
+            speechText = text;
+            speechPop = 0.2f;
+        }
+
+        private void TriggerPetBounce(float impulse)
+        {
+            petSquashVel -= impulse;
+            idleSeconds = 0f;
+        }
+
+        private void PetMascot()
+        {
+            happyTimer = 1.8f;
+            TriggerPetBounce(0.45f);
+            affectionPoints += 12;
+            if (affectionPoints >= 100)
+            {
+                affectionPoints -= 100;
+                affectionLevel = Math.Min(99, affectionLevel + 1);
+                SetSpeech("Yeay!! Level sayang naik jadi Lv." + affectionLevel + "! Sayang kamu! 💖");
+                SpawnHearts(12);
+            }
+            else
+            {
+                string[] purrs =
+                {
+                    "Hehe geli tau dielus-elus~ 💕",
+                    "Nyaa~ tangan kamu hangat banget! ✨",
+                    "Senangnya diperhatiin~ semangat terus ya! 💖",
+                    "Elus lagi dong hehe~ (≧◡≦) ♡"
+                };
+                SetSpeech(purrs[rng.Next(purrs.Length)]);
+                SpawnHearts(7);
+            }
+        }
+
+        private void FeedMascot(int foodType)
+        {
+            snackType = foodType;
+            snackAnimTimer = 1.3f;
+            happyTimer = 2.0f;
+            TriggerPetBounce(0.42f);
+            affectionPoints += 18;
+            if (affectionPoints >= 100)
+            {
+                affectionPoints -= 100;
+                affectionLevel = Math.Min(99, affectionLevel + 1);
+            }
+            SetSpeech(foodType == 0
+                ? "Nyam nyam! Stroberinya manis segar banget~ 🍓💕"
+                : "Mochi dango kenyal kesukaanku! Makasih yaa~ 🍡✨");
+            SpawnHearts(8);
+        }
+
+        private void SpawnHearts(int count)
+        {
+            float baseX = canvasW * 0.5f - curW * 0.30f;
+            float baseY = isExpanded ? Px(62) : Px(22);
+            string[] syms = { "♥", "♡", "✦", "♪" };
+            Color accent = themes[themeIndex].Accent;
+            for (int i = 0; i < count; i++)
+            {
+                particles.Add(new FloatingParticle
+                {
+                    X = baseX + (float)(rng.NextDouble() * 56 - 28) * S,
+                    Y = baseY + (float)(rng.NextDouble() * 20 - 10) * S,
+                    VX = (float)(rng.NextDouble() * 44 - 22) * S,
+                    VY = -(float)(32 + rng.NextDouble() * 42) * S,
+                    Life = 0f,
+                    MaxLife = 0.85f + (float)rng.NextDouble() * 0.55f,
+                    Symbol = syms[i % syms.Length],
+                    Color = (i % 2 == 0) ? Color.FromArgb(255, 115, 168) : accent,
+                    Size = (9f + (float)rng.NextDouble() * 4.5f)
+                });
+            }
+        }
+
+        private void SpawnSparkles(int count)
+        {
+            float cx = canvasW * 0.5f;
+            Color accent = themes[themeIndex].Accent;
+            for (int i = 0; i < count; i++)
+            {
+                particles.Add(new FloatingParticle
+                {
+                    X = cx + (float)(rng.NextDouble() * 180 - 90) * S,
+                    Y = Px(35) + (float)(rng.NextDouble() * 60) * S,
+                    VX = (float)(rng.NextDouble() * 40 - 20) * S,
+                    VY = -(float)(25 + rng.NextDouble() * 35) * S,
+                    Life = 0f,
+                    MaxLife = 0.8f + (float)rng.NextDouble() * 0.4f,
+                    Symbol = "✦",
+                    Color = accent,
+                    Size = 10f
+                });
+            }
+        }
+
+        protected override void OnDeactivate(EventArgs e)
+        {
+            base.OnDeactivate(e);
+            if (isExpanded && !isPinned)
+            {
+                isExpanded = false;
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            localMouse = new PointF(e.X, e.Y);
+            idleSeconds = 0f;
+
+            if (isDraggingNotch)
+            {
+                int screenX = PointToScreen(e.Location).X;
+                horizontalOffset = dragStartOffset + (screenX - dragStartMouseX);
+                PositionOnScreen();
+                return;
+            }
+
+            isHovering = IsPointInsideNotch(e.X, e.Y);
+            string prevHover = hoveredZoneId;
+            hoveredZoneId = null;
+            for (int i = hitZones.Count - 1; i >= 0; i--)
+            {
+                if (hitZones[i].Rect.Contains(e.X, e.Y))
+                {
+                    hoveredZoneId = hitZones[i].Id;
+                    break;
+                }
+            }
+            Cursor = (hoveredZoneId != null || !isExpanded) ? Cursors.Hand : Cursors.Default;
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            isHovering = false;
+            hoveredZoneId = null;
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            idleSeconds = 0f;
+
+            if (e.Button == MouseButtons.Right)
+            {
+                contextMenu.Show(Cursor.Position);
+                return;
+            }
+
+            if (e.Button == MouseButtons.Middle || (e.Button == MouseButtons.Left && (ModifierKeys & Keys.Alt) == Keys.Alt))
+            {
+                isDraggingNotch = true;
+                dragStartMouseX = PointToScreen(e.Location).X;
+                dragStartOffset = horizontalOffset;
+                return;
+            }
+
+            if (e.Button != MouseButtons.Left) return;
+
+            if (!isExpanded)
+            {
+                isExpanded = true;
+                TriggerPetBounce(0.32f);
+                return;
+            }
+
+            // Handle expanded hit zones
+            if (hoveredZoneId != null)
+            {
+                HandleZoneClick(hoveredZoneId);
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            isDraggingNotch = false;
+        }
+
+        private void HandleZoneClick(string id)
+        {
+            switch (id)
+            {
+                case "pet":
+                    PetMascot();
+                    break;
+                case "speech":
+                    SetSpeech(cuteQuotes[rng.Next(cuteQuotes.Length)]);
+                    TriggerPetBounce(0.20f);
+                    break;
+                case "btn_pet_switch":
+                    SwitchMascot(mascotIndex + 1);
+                    break;
+                case "btn_theme":
+                    themeIndex = (themeIndex + 1) % themes.Length;
+                    SetSpeech("Ganti baju tema " + themes[themeIndex].Name + "~ 🎨");
+                    SpawnSparkles(7);
+                    break;
+                case "btn_pin":
+                    isPinned = !isPinned;
+                    SetSpeech(isPinned ? "Notch dikunci tetap terbuka yaa~ 📌" : "Pin dilepas, klik luar buat nutup~ ✨");
+                    break;
+                case "btn_close":
+                    isPinned = false;
+                    isExpanded = false;
+                    break;
+                case "tab_0":
+                    activeTab = 0;
+                    break;
+                case "tab_1":
+                    activeTab = 1;
+                    break;
+                case "tab_2":
+                    activeTab = 2;
+                    SampleSystemStats();
+                    break;
+                case "media_prev":
+                    NativeMethods.TapKey(NativeMethods.VK_MEDIA_PREV_TRACK);
+                    SetSpeech("Putar lagu sebelumnya~ ⏮🎵");
+                    break;
+                case "media_play":
+                    NativeMethods.TapKey(NativeMethods.VK_MEDIA_PLAY_PAUSE);
+                    musicDancing = true;
+                    TriggerPetBounce(0.25f);
+                    SetSpeech("Asyik! Musik jalan terus~ 🎶");
+                    break;
+                case "media_next":
+                    NativeMethods.TapKey(NativeMethods.VK_MEDIA_NEXT_TRACK);
+                    SetSpeech("Lanjut lagu berikutnya~ ⏭🎵");
+                    break;
+                case "vol_down":
+                    NativeMethods.TapKey(NativeMethods.VK_VOLUME_DOWN);
+                    break;
+                case "vol_up":
+                    NativeMethods.TapKey(NativeMethods.VK_VOLUME_UP);
+                    break;
+                case "vinyl":
+                    musicDancing = !musicDancing;
+                    SetSpeech(musicDancing ? "Equalizer ikut joget lagi~ 💃" : " Mode tenang diaktifkan~ 🌙");
+                    break;
+                case "snack_berry":
+                    FeedMascot(0);
+                    break;
+                case "snack_mochi":
+                    FeedMascot(1);
+                    break;
+                case "pomo_toggle":
+                    pomoRunning = !pomoRunning;
+                    lastPomoTick = DateTime.UtcNow;
+                    TriggerPetBounce(0.25f);
+                    SetSpeech(pomoRunning
+                        ? "Ayo fokus bareng! Aku temenin sampai selesai~ 🍅✨"
+                        : "Timer dijeda dulu yaa~ ☕");
+                    break;
+                case "pomo_reset":
+                    pomoRunning = false;
+                    pomoRemainSec = pomoTotalSec;
+                    SetSpeech("Timer di-reset! Siap mulai kapan aja~ ↺");
+                    break;
+                case "pomo_25":
+                    pomoRunning = false;
+                    pomoTotalSec = 25 * 60;
+                    pomoRemainSec = pomoTotalSec;
+                    pomoLabel = "Fokus";
+                    break;
+                case "pomo_5":
+                    pomoRunning = false;
+                    pomoTotalSec = 5 * 60;
+                    pomoRemainSec = pomoTotalSec;
+                    pomoLabel = "Rehat";
+                    break;
+                case "pomo_15":
+                    pomoRunning = false;
+                    pomoTotalSec = 15 * 60;
+                    pomoRemainSec = pomoTotalSec;
+                    pomoLabel = "Santai";
+                    break;
+            }
+        }
+
+        private bool IsPointInsideNotch(float x, float y)
+        {
+            float cx = canvasW * 0.5f;
+            return x >= cx - curW * 0.5f - Px(10) &&
+                   x <= cx + curW * 0.5f + Px(10) &&
+                   y >= 0 && y <= curH + Px(6);
+        }
+
+        private void OnFrameTick(object sender, EventArgs e)
+        {
+            if (isHiddenToTray) return;
+
+            const float dt = 0.016f;
+            animTime += dt;
+
+            // Check cursor proximity & Ctrl peek-dodge
+            Point screenMouse = Cursor.Position;
+            Point clientMouse = PointToClient(screenMouse);
+            bool insideBounds = IsPointInsideNotch(clientMouse.X, clientMouse.Y);
+            if (!insideBounds && isHovering) isHovering = false;
+            else if (insideBounds && !isHovering) { isHovering = true; idleSeconds = 0f; }
+
+            if (!isHovering && !isExpanded)
+                idleSeconds += dt;
+
+            // Hold Ctrl while hovering collapsed notch -> tuck up to 6px so top screen tabs underneath can be clicked!
+            bool ctrlDodge = !isExpanded && insideBounds && ((ModifierKeys & Keys.Control) == Keys.Control);
+
+            float targetW, targetH;
+            if (ctrlDodge)
+            {
+                targetW = Px(160);
+                targetH = Px(5);
+            }
+            else if (isExpanded)
+            {
+                targetW = Px(434);
+                targetH = Px(224);
+            }
+            else if (isHovering)
+            {
+                targetW = Px(312);
+                targetH = Px(48);
+            }
+            else
+            {
+                targetW = pomoRunning ? Px(264) : Px(236);
+                targetH = Px(38);
+            }
+
+            // Smooth critically-damped bouncy spring physics
+            float stiffness = isExpanded ? 0.20f : 0.22f;
+            float damping = isExpanded ? 0.72f : 0.74f;
+            velW = (velW + (targetW - curW) * stiffness) * damping;
+            velH = (velH + (targetH - curH) * stiffness) * damping;
+            curW += velW;
+            curH += velH;
+
+            expandBlend = Math.Max(0f, Math.Min(1f, (curH - Px(56)) / Px(155)));
+
+            // Pet squash & stretch spring
+            petSquashVel = (petSquashVel + (0f - petSquash) * 0.28f) * 0.78f;
+            petSquash += petSquashVel;
+
+            if (speechPop < 1f)
+                speechPop = Math.Min(1f, speechPop + dt * 5.5f);
+
+            // Blink logic
+            blinkTimer -= dt;
+            if (blinkTimer <= 0f)
+            {
+                blinkProgress = 0.18f;
+                blinkTimer = 2.4f + (float)rng.NextDouble() * 3.4f;
+            }
+            if (blinkProgress > 0f)
+                blinkProgress = Math.Max(0f, blinkProgress - dt);
+
+            if (happyTimer > 0f)
+                happyTimer = Math.Max(0f, happyTimer - dt);
+
+            if (snackAnimTimer > 0f)
+                snackAnimTimer = Math.Max(0f, snackAnimTimer - dt);
+
+            if (musicDancing)
+                vinylAngle = (vinylAngle + dt * 95f) % 360f;
+
+            // Update particles
+            for (int i = particles.Count - 1; i >= 0; i--)
+            {
+                FloatingParticle p = particles[i];
+                p.Life += dt;
+                p.X += p.VX * dt;
+                p.Y += p.VY * dt;
+                p.VY *= 0.97f;
+                if (p.Life >= p.MaxLife)
+                    particles.RemoveAt(i);
+            }
+
+            // Sleepy 'zZz' particle every ~1.8s if very idle
+            if (!isExpanded && !pomoRunning && idleSeconds > 45f && rng.NextDouble() < 0.014)
+            {
+                float petX = canvasW * 0.5f - curW * 0.5f + Px(36);
+                particles.Add(new FloatingParticle
+                {
+                    X = petX + Px(10),
+                    Y = Px(16),
+                    VX = Px(8),
+                    VY = -Px(14),
+                    Life = 0f,
+                    MaxLife = 1.6f,
+                    Symbol = "z",
+                    Color = themes[themeIndex].Accent,
+                    Size = 8.5f
+                });
+            }
+
+            // Pomodoro countdown
+            if (pomoRunning)
+            {
+                DateTime now = DateTime.UtcNow;
+                if ((now - lastPomoTick).TotalSeconds >= 1.0)
+                {
+                    int elapsed = (int)(now - lastPomoTick).TotalSeconds;
+                    lastPomoTick = lastPomoTick.AddSeconds(elapsed);
+                    pomoRemainSec = Math.Max(0, pomoRemainSec - elapsed);
+                    if (pomoRemainSec == 0)
+                    {
+                        pomoRunning = false;
+                        isExpanded = true;
+                        activeTab = 1;
+                        happyTimer = 3.0f;
+                        TriggerPetBounce(0.5f);
+                        SpawnHearts(14);
+                        SetSpeech("Yeay!! Waktu " + pomoLabel + " selesai! Istirahat dulu yaa~ 🎉💕");
+                        System.Media.SystemSounds.Asterisk.Play();
+                    }
+                }
+            }
+
+            // Sample CPU/RAM/Battery every 2s
+            if ((DateTime.UtcNow - lastStatsSample).TotalSeconds >= 2.0)
+            {
+                SampleSystemStats();
+            }
+
+            RenderLayeredNotch(clientMouse);
+        }
+
+        private void SampleSystemStats()
+        {
+            lastStatsSample = DateTime.UtcNow;
+
+            NativeMethods.FILETIME idleFt, kernelFt, userFt;
+            if (NativeMethods.GetSystemTimes(out idleFt, out kernelFt, out userFt))
+            {
+                ulong idle = idleFt.ToUInt64();
+                ulong kernel = kernelFt.ToUInt64();
+                ulong user = userFt.ToUInt64();
+                if (prevKernel != 0 || prevUser != 0)
+                {
+                    ulong dIdle = idle - prevIdle;
+                    ulong dTotal = (kernel - prevKernel) + (user - prevUser);
+                    if (dTotal > 0)
+                    {
+                        float busy = 100f * (1.0f - (float)dIdle / (float)dTotal);
+                        cpuPercent = Math.Max(0f, Math.Min(100f, cpuPercent * 0.4f + busy * 0.6f));
+                    }
+                }
+                prevIdle = idle;
+                prevKernel = kernel;
+                prevUser = user;
+            }
+
+            NativeMethods.MEMORYSTATUSEX mem = new NativeMethods.MEMORYSTATUSEX();
+            mem.dwLength = (uint)Marshal.SizeOf(typeof(NativeMethods.MEMORYSTATUSEX));
+            if (NativeMethods.GlobalMemoryStatusEx(ref mem) && mem.ullTotalPhys > 0)
+            {
+                ramPercent = mem.dwMemoryLoad;
+                ramTotalGb = (float)(mem.ullTotalPhys / (1024.0 * 1024.0 * 1024.0));
+                ramUsedGb = (float)((mem.ullTotalPhys - mem.ullAvailPhys) / (1024.0 * 1024.0 * 1024.0));
+            }
+
+            NativeMethods.SYSTEM_POWER_STATUS sps;
+            if (NativeMethods.GetSystemPowerStatus(out sps))
+            {
+                hasBattery = (sps.BatteryFlag != 128 && sps.BatteryLifePercent <= 100);
+                batteryPercent = hasBattery ? sps.BatteryLifePercent : 100;
+                batteryCharging = (sps.ACLineStatus == 1);
+            }
+        }
+
+        private GraphicsPath BuildNotchPath(float cx, float w, float h, float expandPad)
+        {
+            GraphicsPath path = new GraphicsPath();
+            w = Math.Max(Px(60), w + expandPad * 2f);
+            h = Math.Max(Px(5), h + expandPad);
+
+            float er = Math.Min(Px(13), h * 0.36f);
+            float br = Math.Min(Px(20), Math.Min(w * 0.25f, h * 0.48f));
+            if (er < 1.0f) er = 1.0f;
+            if (br < 1.5f) br = 1.5f;
+
+            float left = cx - w * 0.5f;
+            float right = cx + w * 0.5f;
+
+            // Top-left concave ear fillet
+            path.AddArc(left - 2f * er, 0f, 2f * er, 2f * er, 270f, 90f);
+            // Bottom-left rounded corner (note: GDI+ AddArc sweeps clockwise; 180 -> -90 reaches bottom 90!)
+            path.AddArc(left, h - 2f * br, 2f * br, 2f * br, 180f, -90f);
+            // Bottom-right rounded corner
+            path.AddArc(right - 2f * br, h - 2f * br, 2f * br, 2f * br, 90f, -90f);
+            // Top-right concave ear fillet
+            path.AddArc(right, 0f, 2f * er, 2f * er, 180f, 90f);
+            path.CloseFigure();
+            return path;
+        }
+
+        private GraphicsPath BuildRoundRect(RectangleF r, float radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = Math.Min(radius * 2f, Math.Min(r.Width, r.Height));
+            if (d <= 1f)
+            {
+                p.AddRectangle(r);
+                return p;
+            }
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        private void RenderLayeredNotch(Point clientMouse)
+        {
+            hitZones.Clear();
+            NotchTheme th = themes[themeIndex];
+            float cx = canvasW * 0.5f;
+            float w = Math.Max(Px(80), Math.Min(canvasW - Px(34), curW));
+            float h = Math.Max(Px(5), Math.Min(canvasH - Px(14), curH));
+
+            using (Graphics g = Graphics.FromImage(surfaceBmp))
+            {
+                g.Clear(Color.Transparent);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+
+                // Soft pastel outer aura shadow (kept tight so click-through outside stays crisp)
+                for (int layer = 3; layer >= 1; layer--)
+                {
+                    int a = (4 - layer) * 10;
+                    using (GraphicsPath shadowPath = BuildNotchPath(cx, w, h, layer * Px(1.8f)))
+                    using (SolidBrush sb = new SolidBrush(Color.FromArgb(a, th.Accent.R / 3, th.Accent.G / 3, th.Accent.B / 3)))
+                    {
+                        g.FillPath(sb, shadowPath);
+                    }
+                }
+
+                // Main Notch Body
+                using (GraphicsPath mainPath = BuildNotchPath(cx, w, h, 0f))
+                {
+                    using (LinearGradientBrush bgBrush = new LinearGradientBrush(
+                        new PointF(cx, 0f), new PointF(cx, h + 1f), th.BgTop, th.BgBottom))
+                    {
+                        g.FillPath(bgBrush, mainPath);
+                    }
+
+                    // Clip interior contents cleanly to the notch silhouette!
+                    Region oldClip = g.Clip;
+                    g.SetClip(mainPath, CombineMode.Intersect);
+
+                    if (h > Px(14))
+                    {
+                        if (expandBlend < 0.35f)
+                        {
+                            DrawCompactOrHoverContent(g, th, cx, w, h, clientMouse);
+                        }
+                        if (expandBlend > 0.12f)
+                        {
+                            DrawExpandedDashboard(g, th, cx, w, h, expandBlend, clientMouse);
+                        }
+                    }
+
+                    g.Clip = oldClip;
+
+                    // Cute pastel inner/rim glow border along curved sides & bottom
+                    using (Pen rimPen = new Pen(th.BorderGlow, Px(1.4f)))
+                    {
+                        g.DrawPath(rimPen, mainPath);
+                    }
+                    // Hide top y=0 seam so it blends seamlessly into screen bezel
+                    using (Pen topSeam = new Pen(th.BgTop, Px(2.2f)))
+                    {
+                        g.DrawLine(topSeam, cx - w * 0.5f - Px(12), 0f, cx + w * 0.5f + Px(12), 0f);
+                    }
+                }
+
+                // Draw floating hearts / sparkles / zZz (can float slightly outside/inside!)
+                DrawParticles(g);
+            }
+
+            PushBitmapToLayeredWindow(surfaceBmp);
+        }
+
+        private void DrawCompactOrHoverContent(Graphics g, NotchTheme th, float cx, float w, float h, Point clientMouse)
+        {
+            float alphaFactor = Math.Max(0f, Math.Min(1f, 1f - expandBlend * 2.8f));
+            if (alphaFactor <= 0.02f) return;
+
+            float left = cx - w * 0.5f;
+            float right = cx + w * 0.5f;
+            float midY = h * 0.52f;
+
+            // Left: Cute peeking mascot face!
+            float petX = left + Px(28);
+            float petY = midY + Px(2);
+            DrawKawaiiMascot(g, petX, petY, Px(13.5f), clientMouse, alphaFactor);
+
+            // Center-Left: Live Clock
+            string timeStr = DateTime.Now.ToString("HH:mm");
+            using (Font timeFont = new Font("Segoe UI", 10.2f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alphaFactor)))
+            {
+                SizeF ts = g.MeasureString(timeStr, timeFont);
+                float tx = left + Px(52);
+                g.DrawString(timeStr, timeFont, tb, tx, midY - ts.Height * 0.5f);
+
+                if (isHovering && !isExpanded && w > Px(275))
+                {
+                    // Hover Peek extra cute badge: "Klik aku ✨"
+                    string hint = "Klik aku ✨";
+                    using (Font hf = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point))
+                    {
+                        SizeF hs = g.MeasureString(hint, hf);
+                        RectangleF pill = new RectangleF(right - hs.Width - Px(24), midY - Px(11), hs.Width + Px(12), Px(22));
+                        using (GraphicsPath pp = BuildRoundRect(pill, Px(11)))
+                        using (SolidBrush pb = new SolidBrush(WithAlpha(th.AccentSoft, alphaFactor)))
+                        using (SolidBrush hb = new SolidBrush(WithAlpha(th.Accent, alphaFactor)))
+                        {
+                            g.FillPath(pb, pp);
+                            g.DrawString(hint, hf, hb, pill.X + Px(6), pill.Y + (pill.Height - hs.Height) * 0.5f);
+                        }
+                    }
+                }
+                else if (pomoRunning)
+                {
+                    // Pomodoro mini pill on compact notch!
+                    string pStr = string.Format("🍅 {0:00}:{1:00}", pomoRemainSec / 60, pomoRemainSec % 60);
+                    using (Font pf = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point))
+                    {
+                        SizeF ps = g.MeasureString(pStr, pf);
+                        RectangleF pill = new RectangleF(right - ps.Width - Px(20), midY - Px(10.5f), ps.Width + Px(10), Px(21));
+                        using (GraphicsPath pp = BuildRoundRect(pill, Px(10)))
+                        using (SolidBrush pb = new SolidBrush(WithAlpha(th.AccentSoft, alphaFactor)))
+                        using (SolidBrush fb = new SolidBrush(WithAlpha(th.Accent, alphaFactor)))
+                        {
+                            g.FillPath(pb, pp);
+                            g.DrawString(pStr, pf, fb, pill.X + Px(5), pill.Y + (pill.Height - ps.Height) * 0.5f);
+                        }
+                    }
+                }
+                else
+                {
+                    // Cute animated mini equalizer bars + pastel heart on right
+                    float eqRight = right - Px(18);
+                    DrawMiniEqualizer(g, eqRight - Px(30), midY, Px(24), Px(14), th.Accent, alphaFactor);
+
+                    float heartPulse = 1f + 0.14f * (float)Math.Sin(animTime * 4.2f);
+                    using (Font heartF = new Font("Segoe UI Symbol", 8.5f * heartPulse, FontStyle.Regular, GraphicsUnit.Point))
+                    using (SolidBrush hb = new SolidBrush(WithAlpha(th.Accent, alphaFactor)))
+                    {
+                        g.DrawString("♥", heartF, hb, eqRight - Px(4), midY - Px(8));
+                    }
+                }
+            }
+        }
+
+        private void DrawExpandedDashboard(Graphics g, NotchTheme th, float cx, float w, float h, float alpha, Point clientMouse)
+        {
+            float left = cx - w * 0.5f + Px(16);
+            float right = cx + w * 0.5f - Px(16);
+            float innerW = right - left;
+
+            // --- HEADER: Interactive Kawaii Pet Playground + Speech Bubble + Quick Top Icons ---
+            RectangleF petBox = new RectangleF(left, Px(12), Px(64), Px(64));
+            hitZones.Add(new HitZone("pet", petBox));
+            bool petHover = (hoveredZoneId == "pet");
+
+            using (GraphicsPath petBg = BuildRoundRect(petBox, Px(16)))
+            using (SolidBrush pb = new SolidBrush(WithAlpha(petHover ? th.CardHover : th.AccentSoft, alpha)))
+            using (Pen pp = new Pen(WithAlpha(th.Accent, alpha * (petHover ? 0.85f : 0.35f)), Px(1.2f)))
+            {
+                g.FillPath(pb, petBg);
+                g.DrawPath(pp, petBg);
+            }
+
+            DrawKawaiiMascot(g, petBox.X + petBox.Width * 0.5f, petBox.Y + petBox.Height * 0.55f, Px(22f), clientMouse, alpha);
+
+            // Top-right mini round action buttons: Pet Switch, Theme, Pin, Close
+            float btnSize = Px(24);
+            float btnGap = Px(5);
+            string[] topIds = { "btn_close", "btn_pin", "btn_theme", "btn_pet_switch" };
+            string[] topIcons = { "✕", "📌", "🎨", "🐾" };
+            float curBtnRight = right;
+            for (int i = 0; i < topIds.Length; i++)
+            {
+                RectangleF br = new RectangleF(curBtnRight - btnSize, Px(12), btnSize, btnSize);
+                hitZones.Add(new HitZone(topIds[i], br));
+                bool activePin = (topIds[i] == "btn_pin" && isPinned);
+                DrawIconPill(g, th, br, topIcons[i], hoveredZoneId == topIds[i] || activePin, alpha, 8.5f);
+                curBtnRight -= (btnSize + btnGap);
+            }
+
+            // Pet Title + Affection Level Hearts
+            float infoLeft = petBox.Right + Px(10);
+            using (Font nameF = new Font("Segoe UI", 9.5f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font lvlF = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush nb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+            using (SolidBrush ab = new SolidBrush(WithAlpha(th.Accent, alpha)))
+            {
+                g.DrawString(mascotNames[mascotIndex], nameF, nb, infoLeft, Px(12));
+                SizeF ns = g.MeasureString(mascotNames[mascotIndex], nameF);
+                string lvlStr = "♥ Lv." + affectionLevel;
+                g.DrawString(lvlStr, lvlF, ab, infoLeft + ns.Width + Px(4), Px(14));
+            }
+
+            // Cute Speech Bubble (clickable for random cute quotes!)
+            float bubbleW = Math.Max(Px(100), right - infoLeft);
+            RectangleF bubbleRect = new RectangleF(infoLeft, Px(39), bubbleW, Px(37));
+            hitZones.Add(new HitZone("speech", bubbleRect));
+            using (GraphicsPath bp = BuildRoundRect(bubbleRect, Px(11)))
+            using (SolidBrush bb = new SolidBrush(WithAlpha(hoveredZoneId == "speech" ? th.CardHover : th.CardBg, alpha)))
+            using (Pen bpen = new Pen(WithAlpha(th.Accent, alpha * 0.30f), Px(1f)))
+            using (Font sf = new Font("Segoe UI", 8.3f, FontStyle.Regular, GraphicsUnit.Point))
+            using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+            {
+                g.FillPath(bb, bp);
+                g.DrawPath(bpen, bp);
+                StringFormat fmt = new StringFormat
+                {
+                    Alignment = StringAlignment.Near,
+                    LineAlignment = StringAlignment.Center,
+                    Trimming = StringTrimming.EllipsisCharacter
+                };
+                RectangleF textPad = new RectangleF(bubbleRect.X + Px(9), bubbleRect.Y + Px(2), bubbleRect.Width - Px(16), bubbleRect.Height - Px(4));
+                g.DrawString(speechText, sf, sb, textPad, fmt);
+            }
+
+            // Snack flying animation when feeding!
+            if (snackAnimTimer > 0f)
+            {
+                float t = 1f - (snackAnimTimer / 1.3f);
+                float sx = infoLeft + Px(40) * (1f - t) + (petBox.X + petBox.Width * 0.5f - infoLeft) * t;
+                float sy = Px(52) - (float)Math.Sin(t * Math.PI) * Px(22);
+                using (Font snF = new Font("Segoe UI Emoji", 13f, FontStyle.Regular, GraphicsUnit.Point))
+                using (SolidBrush snB = new SolidBrush(WithAlpha(Color.White, alpha)))
+                {
+                    g.DrawString(snackType == 0 ? "🍓" : "🍡", snF, snB, sx - Px(10), sy - Px(10));
+                }
+            }
+
+            // --- TAB BAR ---
+            float tabY = Px(84);
+            float tabH = Px(26);
+            string[] tabTitles = { "🎵 Musik & Mood", "🍅 Fokus Timer", "💻 Status PC" };
+            float tabGap = Px(6);
+            float tabW = (innerW - tabGap * 2f) / 3f;
+            for (int i = 0; i < 3; i++)
+            {
+                RectangleF tr = new RectangleF(left + i * (tabW + tabGap), tabY, tabW, tabH);
+                string tid = "tab_" + i;
+                hitZones.Add(new HitZone(tid, tr));
+                bool isSel = (activeTab == i);
+                bool isHov = (hoveredZoneId == tid);
+
+                using (GraphicsPath tp = BuildRoundRect(tr, Px(12)))
+                using (SolidBrush tb = new SolidBrush(WithAlpha(
+                    isSel ? th.Accent : (isHov ? th.CardHover : th.CardBg),
+                    isSel ? alpha * 0.92f : alpha)))
+                using (Font tf = new Font("Segoe UI", 8.2f, FontStyle.Bold, GraphicsUnit.Point))
+                using (SolidBrush txtB = new SolidBrush(WithAlpha(
+                    isSel ? Color.FromArgb(24, 16, 28) : th.TextPrimary, alpha)))
+                {
+                    g.FillPath(tb, tp);
+                    StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                    g.DrawString(tabTitles[i], tf, txtB, tr, cfmt);
+                }
+            }
+
+            // --- ACTIVE TAB CONTENT AREA ---
+            RectangleF contentRect = new RectangleF(left, Px(118), innerW, Px(92));
+            if (activeTab == 0)
+                DrawMusicAndSnacksTab(g, th, contentRect, alpha);
+            else if (activeTab == 1)
+                DrawPomodoroTab(g, th, contentRect, alpha);
+            else
+                DrawSystemStatsTab(g, th, contentRect, alpha);
+        }
+
+        private void DrawMusicAndSnacksTab(Graphics g, NotchTheme th, RectangleF area, float alpha)
+        {
+            // Left card: Cute spinning vinyl + visualizer + media controls
+            float leftW = area.Width * 0.61f;
+            RectangleF musicCard = new RectangleF(area.X, area.Y, leftW, area.Height);
+            using (GraphicsPath mp = BuildRoundRect(musicCard, Px(14)))
+            using (SolidBrush mb = new SolidBrush(WithAlpha(th.CardBg, alpha)))
+            {
+                g.FillPath(mp, mb);
+            }
+
+            // Cute Spinning Vinyl Disc
+            float discR = Px(19);
+            float discCX = musicCard.X + Px(28);
+            float discCY = musicCard.Y + Px(27);
+            RectangleF vinylBox = new RectangleF(discCX - discR, discCY - discR, discR * 2, discR * 2);
+            hitZones.Add(new HitZone("vinyl", vinylBox));
+
+            GraphicsState st = g.Save();
+            g.TranslateTransform(discCX, discCY);
+            g.RotateTransform(vinylAngle);
+            using (SolidBrush db = new SolidBrush(WithAlpha(Color.FromArgb(32, 28, 42), alpha)))
+            using (Pen groove = new Pen(WithAlpha(Color.FromArgb(90, 255, 255, 255), alpha * 0.35f), Px(1f)))
+            using (SolidBrush centerLbl = new SolidBrush(WithAlpha(th.Accent, alpha)))
+            using (SolidBrush holeB = new SolidBrush(WithAlpha(th.BgBottom, alpha)))
+            {
+                g.FillEllipse(db, -discR, -discR, discR * 2, discR * 2);
+                g.DrawArc(groove, -discR * 0.72f, -discR * 0.72f, discR * 1.44f, discR * 1.44f, 20, 110);
+                g.DrawArc(groove, -discR * 0.72f, -discR * 0.72f, discR * 1.44f, discR * 1.44f, 200, 110);
+                g.FillEllipse(centerLbl, -discR * 0.40f, -discR * 0.40f, discR * 0.80f, discR * 0.80f);
+                g.FillEllipse(holeB, -Px(2.5f), -Px(2.5f), Px(5f), Px(5f));
+            }
+            g.Restore(st);
+
+            // Date/Clock + Equalizer inside music card top-right
+            string dayDate = DateTime.Now.ToString("HH:mm • dd MMM");
+            using (Font df = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+            {
+                g.DrawString(dayDate, df, tb, musicCard.X + Px(54), musicCard.Y + Px(10));
+            }
+            DrawMiniEqualizer(g, musicCard.X + Px(56), musicCard.Y + Px(37), musicCard.Width - Px(70), Px(15), th.Accent, alpha);
+
+            // Media buttons row at bottom of music card: Prev, Play/Pause, Next, Vol-, Vol+
+            string[] mIds = { "media_prev", "media_play", "media_next", "vol_down", "vol_up" };
+            string[] mLbl = { "⏮", "⏯", "⏭", "🔉", "🔊" };
+            float mGap = Px(5);
+            float mBtnW = (musicCard.Width - Px(20) - mGap * 4f) / 5f;
+            float mBtnY = musicCard.Bottom - Px(31);
+            for (int i = 0; i < mIds.Length; i++)
+            {
+                RectangleF mr = new RectangleF(musicCard.X + Px(10) + i * (mBtnW + mGap), mBtnY, mBtnW, Px(24));
+                hitZones.Add(new HitZone(mIds[i], mr));
+                bool highlight = (i == 1) || (hoveredZoneId == mIds[i]);
+                DrawActionButton(g, th, mr, mLbl[i], highlight, i == 1, alpha, 8.5f);
+            }
+
+            // Right card: Cute Snacks & Pet Care!
+            float rightX = musicCard.Right + Px(8);
+            float rightW = area.Right - rightX;
+            RectangleF careCard = new RectangleF(rightX, area.Y, rightW, area.Height);
+            using (GraphicsPath cp = BuildRoundRect(careCard, Px(14)))
+            using (SolidBrush cb = new SolidBrush(WithAlpha(th.CardBg, alpha)))
+            {
+                g.FillPath(cb, cp);
+            }
+
+            // Affection heart progress bar
+            using (Font cf = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
+            {
+                g.DrawString("Kasih Sayang ♥ " + affectionPoints + "%", cf, tb, careCard.X + Px(10), careCard.Y + Px(8));
+            }
+            RectangleF barBg = new RectangleF(careCard.X + Px(10), careCard.Y + Px(26), careCard.Width - Px(20), Px(7));
+            DrawCuteProgressBar(g, th, barBg, affectionPoints / 100f, alpha);
+
+            // Two cute snack buttons: Strawberry & Mochi
+            float sBtnY = careCard.Y + Px(40);
+            float sBtnH = Px(21);
+            RectangleF berryBtn = new RectangleF(careCard.X + Px(9), sBtnY, careCard.Width - Px(18), sBtnH);
+            RectangleF mochiBtn = new RectangleF(careCard.X + Px(9), sBtnY + sBtnH + Px(5), careCard.Width - Px(18), sBtnH);
+            hitZones.Add(new HitZone("snack_berry", berryBtn));
+            hitZones.Add(new HitZone("snack_mochi", mochiBtn));
+            DrawActionButton(g, th, berryBtn, "🍓 Kasih Stroberi", hoveredZoneId == "snack_berry", false, alpha, 8.0f);
+            DrawActionButton(g, th, mochiBtn, "🍡 Kasih Mochi", hoveredZoneId == "snack_mochi", false, alpha, 8.0f);
+        }
+
+        private void DrawPomodoroTab(Graphics g, NotchTheme th, RectangleF area, float alpha)
+        {
+            using (GraphicsPath bg = BuildRoundRect(area, Px(14)))
+            using (SolidBrush bb = new SolidBrush(WithAlpha(th.CardBg, alpha)))
+            {
+                g.FillPath(bb, bg);
+            }
+
+            string clock = string.Format("{0:00}:{1:00}", pomoRemainSec / 60, pomoRemainSec % 60);
+            using (Font bigF = new Font("Segoe UI", 20f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font subF = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+            using (SolidBrush ab = new SolidBrush(WithAlpha(th.Accent, alpha)))
+            {
+                g.DrawString(clock, bigF, tb, area.X + Px(14), area.Y + Px(10));
+                string status = (pomoRunning ? "🔥 Sedang " : "☕ Siap ") + pomoLabel;
+                g.DrawString(status, subF, ab, area.X + Px(16), area.Y + Px(48));
+            }
+
+            float pct = pomoTotalSec > 0 ? 1f - ((float)pomoRemainSec / pomoTotalSec) : 0f;
+            DrawCuteProgressBar(g, th, new RectangleF(area.X + Px(16), area.Y + Px(71), Px(115), Px(8)), pct, alpha);
+
+            // Right side controls: Start/Pause + Reset on top row, 25m / 5m / 15m presets on bottom row
+            float ctrlLeft = area.X + Px(148);
+            float ctrlW = area.Right - ctrlLeft - Px(12);
+            float halfW = (ctrlW - Px(6)) * 0.5f;
+
+            RectangleF startRect = new RectangleF(ctrlLeft, area.Y + Px(14), halfW + Px(18), Px(29));
+            RectangleF resetRect = new RectangleF(startRect.Right + Px(6), area.Y + Px(14), halfW - Px(18), Px(29));
+            hitZones.Add(new HitZone("pomo_toggle", startRect));
+            hitZones.Add(new HitZone("pomo_reset", resetRect));
+
+            DrawActionButton(g, th, startRect, pomoRunning ? "⏸ Jeda" : "▶ Mulai Fokus", true, true, alpha, 8.5f);
+            DrawActionButton(g, th, resetRect, "↺ Reset", hoveredZoneId == "pomo_reset", false, alpha, 8.2f);
+
+            string[] pIds = { "pomo_25", "pomo_5", "pomo_15" };
+            string[] pTxt = { "🍅 25m Fokus", "☕ 5m Rehat", "🌙 15m Santai" };
+            float thirdW = (ctrlW - Px(12)) / 3f;
+            for (int i = 0; i < 3; i++)
+            {
+                RectangleF pr = new RectangleF(ctrlLeft + i * (thirdW + Px(6)), area.Y + Px(52), thirdW, Px(26));
+                hitZones.Add(new HitZone(pIds[i], pr));
+                DrawActionButton(g, th, pr, pTxt[i], hoveredZoneId == pIds[i], false, alpha, 7.8f);
+            }
+        }
+
+        private void DrawSystemStatsTab(Graphics g, NotchTheme th, RectangleF area, float alpha)
+        {
+            using (GraphicsPath bg = BuildRoundRect(area, Px(14)))
+            using (SolidBrush bb = new SolidBrush(WithAlpha(th.CardBg, alpha)))
+            {
+                g.FillPath(bb, bg);
+            }
+
+            float rowX = area.X + Px(14);
+            float rowW = area.Width - Px(28);
+
+            // Row 1: CPU
+            DrawStatRow(g, th, rowX, area.Y + Px(11), rowW,
+                "⚡ Prosesor (CPU)", string.Format("{0:0}%", cpuPercent), cpuPercent / 100f, alpha);
+
+            // Row 2: RAM
+            DrawStatRow(g, th, rowX, area.Y + Px(39), rowW,
+                "🍡 Memori (RAM)", string.Format("{0:0.0}/{1:0} GB ({2:0}%)", ramUsedGb, ramTotalGb, ramPercent), ramPercent / 100f, alpha);
+
+            // Row 3: Battery / Power
+            string batLabel = hasBattery
+                ? (batteryCharging ? "🔋 Baterai (Mengisi ⚡)" : "🔋 Baterai Laptop")
+                : "🔌 Daya Listrik PC";
+            string batVal = hasBattery ? (batteryPercent + "%") : "AC Aktif ✨";
+            DrawStatRow(g, th, rowX, area.Y + Px(67), rowW,
+                batLabel, batVal, batteryPercent / 100f, alpha);
+        }
+
+        private void DrawStatRow(Graphics g, NotchTheme th, float x, float y, float w, string label, string val, float ratio, float alpha)
+        {
+            using (Font lf = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush lb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+            using (SolidBrush vb = new SolidBrush(WithAlpha(th.Accent, alpha)))
+            {
+                g.DrawString(label, lf, lb, x, y);
+                SizeF vs = g.MeasureString(val, lf);
+                g.DrawString(val, lf, vb, x + w - vs.Width, y);
+            }
+            DrawCuteProgressBar(g, th, new RectangleF(x, y + Px(16), w, Px(6.5f)), ratio, alpha);
+        }
+
+        private void DrawCuteProgressBar(Graphics g, NotchTheme th, RectangleF rect, float ratio, float alpha)
+        {
+            ratio = Math.Max(0.04f, Math.Min(1f, ratio));
+            using (GraphicsPath bgP = BuildRoundRect(rect, rect.Height * 0.5f))
+            using (SolidBrush bgB = new SolidBrush(WithAlpha(Color.FromArgb(45, 128, 128, 145), alpha)))
+            {
+                g.FillPath(bgB, bgP);
+            }
+            RectangleF fillR = new RectangleF(rect.X, rect.Y, rect.Width * ratio, rect.Height);
+            using (GraphicsPath fgP = BuildRoundRect(fillR, rect.Height * 0.5f))
+            using (SolidBrush fgB = new SolidBrush(WithAlpha(th.Accent, alpha)))
+            {
+                g.FillPath(fgB, fgP);
+            }
+        }
+
+        private void DrawIconPill(Graphics g, NotchTheme th, RectangleF r, string icon, bool activeOrHover, float alpha, float ptSize)
+        {
+            using (GraphicsPath p = BuildRoundRect(r, r.Height * 0.45f))
+            using (SolidBrush b = new SolidBrush(WithAlpha(activeOrHover ? th.CardHover : th.CardBg, alpha)))
+            using (Font f = new Font("Segoe UI Emoji", ptSize, FontStyle.Regular, GraphicsUnit.Point))
+            using (SolidBrush tb = new SolidBrush(WithAlpha(activeOrHover ? th.Accent : th.TextPrimary, alpha)))
+            {
+                g.FillPath(b, p);
+                StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                g.DrawString(icon, f, tb, r, sf);
+            }
+        }
+
+        private void DrawActionButton(Graphics g, NotchTheme th, RectangleF r, string text, bool hover, bool primaryAccent, float alpha, float ptSize)
+        {
+            Color bg = primaryAccent ? th.Accent : (hover ? th.CardHover : Color.FromArgb(32, 255, 255, 255));
+            Color fg = primaryAccent ? Color.FromArgb(24, 16, 28) : th.TextPrimary;
+
+            using (GraphicsPath p = BuildRoundRect(r, Px(9)))
+            using (SolidBrush b = new SolidBrush(WithAlpha(bg, primaryAccent ? alpha * 0.94f : alpha)))
+            using (Pen border = new Pen(WithAlpha(th.Accent, alpha * (hover ? 0.65f : 0.22f)), Px(1f)))
+            using (Font f = new Font("Segoe UI", ptSize, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush tb = new SolidBrush(WithAlpha(fg, alpha)))
+            {
+                g.FillPath(b, p);
+                if (!primaryAccent) g.DrawPath(border, p);
+                StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                g.DrawString(text, f, tb, r, sf);
+            }
+        }
+
+        private void DrawMiniEqualizer(Graphics g, float x, float midY, float w, float maxH, Color color, float alpha)
+        {
+            int bars = 5;
+            float barW = Px(3.2f);
+            float gap = (w - bars * barW) / Math.Max(1, bars - 1);
+            using (SolidBrush b = new SolidBrush(WithAlpha(color, alpha)))
+            {
+                for (int i = 0; i < bars; i++)
+                {
+                    float wave = musicDancing
+                        ? 0.30f + 0.70f * Math.Abs((float)Math.Sin(animTime * (4.2f + i * 0.85f) + i * 1.1f))
+                        : 0.22f;
+                    float bh = Math.Max(Px(3), maxH * wave);
+                    RectangleF br = new RectangleF(x + i * (barW + gap), midY - bh * 0.5f, barW, bh);
+                    using (GraphicsPath bp = BuildRoundRect(br, barW * 0.5f))
+                    {
+                        g.FillPath(b, bp);
+                    }
+                }
+            }
+        }
+
+        private void DrawKawaiiMascot(Graphics g, float cx, float cy, float radius, Point clientMouse, float alpha)
+        {
+            GraphicsState state = g.Save();
+            float breathe = (float)Math.Sin(animTime * 3.2f) * Px(1.1f);
+            float sx = 1f - petSquash * 0.38f;
+            float sy = 1f + petSquash * 0.45f;
+
+            g.TranslateTransform(cx, cy + breathe);
+            g.ScaleTransform(sx, sy);
+
+            Color bodyCol, earInnerCol;
+            if (mascotIndex == 0) // Mochi Cat
+            {
+                bodyCol = Color.FromArgb(255, 250, 252);
+                earInnerCol = Color.FromArgb(255, 158, 194);
+            }
+            else if (mascotIndex == 1) // Sakura Bunny
+            {
+                bodyCol = Color.FromArgb(255, 240, 246);
+                earInnerCol = Color.FromArgb(255, 145, 185);
+            }
+            else if (mascotIndex == 2) // Boba Bear
+            {
+                bodyCol = Color.FromArgb(212, 168, 134);
+                earInnerCol = Color.FromArgb(245, 218, 192);
+            }
+            else // Matcha Frog
+            {
+                bodyCol = Color.FromArgb(164, 230, 168);
+                earInnerCol = Color.FromArgb(255, 162, 178);
+            }
+
+            float r = radius;
+
+            // --- EARS ---
+            using (SolidBrush bodyB = new SolidBrush(WithAlpha(bodyCol, alpha)))
+            using (SolidBrush innerB = new SolidBrush(WithAlpha(earInnerCol, alpha)))
+            {
+                if (mascotIndex == 0) // Pointy Cat Ears
+                {
+                    float twitch = (happyTimer > 0f) ? (float)Math.Sin(animTime * 22f) * r * 0.12f : 0f;
+                    PointF[] earL = { new PointF(-r * 0.85f, -r * 0.15f), new PointF(-r * 0.72f, -r * 1.12f + twitch), new PointF(-r * 0.18f, -r * 0.68f) };
+                    PointF[] earR = { new PointF(r * 0.85f, -r * 0.15f), new PointF(r * 0.72f, -r * 1.12f - twitch), new PointF(r * 0.18f, -r * 0.68f) };
+                    g.FillPolygon(bodyB, earL);
+                    g.FillPolygon(bodyB, earR);
+
+                    PointF[] inL = { new PointF(-r * 0.72f, -r * 0.26f), new PointF(-r * 0.65f, -r * 0.90f + twitch), new PointF(-r * 0.30f, -r * 0.62f) };
+                    PointF[] inR = { new PointF(r * 0.72f, -r * 0.26f), new PointF(r * 0.65f, -r * 0.90f - twitch), new PointF(r * 0.30f, -r * 0.62f) };
+                    g.FillPolygon(innerB, inL);
+                    g.FillPolygon(innerB, inR);
+                }
+                else if (mascotIndex == 1) // Long Bunny Ears
+                {
+                    float wiggle = (float)Math.Sin(animTime * 4.5f) * 5f;
+                    GraphicsState e1 = g.Save();
+                    g.RotateTransform(-12f + wiggle);
+                    g.FillEllipse(bodyB, -r * 0.62f, -r * 1.55f, r * 0.44f, r * 1.10f);
+                    g.FillEllipse(innerB, -r * 0.52f, -r * 1.40f, r * 0.24f, r * 0.78f);
+                    g.Restore(e1);
+
+                    GraphicsState e2 = g.Save();
+                    g.RotateTransform(14f - wiggle);
+                    g.FillEllipse(bodyB, r * 0.18f, -r * 1.55f, r * 0.44f, r * 1.10f);
+                    g.FillEllipse(innerB, r * 0.28f, -r * 1.40f, r * 0.24f, r * 0.78f);
+                    g.Restore(e2);
+                }
+                else if (mascotIndex == 2) // Round Bear Ears
+                {
+                    g.FillEllipse(bodyB, -r * 0.98f, -r * 0.98f, r * 0.65f, r * 0.65f);
+                    g.FillEllipse(bodyB, r * 0.33f, -r * 0.98f, r * 0.65f, r * 0.65f);
+                    g.FillEllipse(innerB, -r * 0.84f, -r * 0.84f, r * 0.38f, r * 0.38f);
+                    g.FillEllipse(innerB, r * 0.46f, -r * 0.84f, r * 0.38f, r * 0.38f);
+                }
+                else // Frog top eye bumps
+                {
+                    g.FillEllipse(bodyB, -r * 0.78f, -r * 0.92f, r * 0.64f, r * 0.64f);
+                    g.FillEllipse(bodyB, r * 0.14f, -r * 0.92f, r * 0.64f, r * 0.64f);
+                }
+
+                // --- CHUBBY MOCHI HEAD ---
+                g.FillEllipse(bodyB, -r * 1.02f, -r * 0.76f, r * 2.04f, r * 1.62f);
+
+                // Bear cream snout
+                if (mascotIndex == 2)
+                {
+                    g.FillEllipse(innerB, -r * 0.38f, -r * 0.04f, r * 0.76f, r * 0.54f);
+                }
+            }
+
+            // --- ROSY BLUSHING CHEEKS ---
+            float blushAlpha = (happyTimer > 0f) ? 0.88f : 0.62f;
+            using (SolidBrush cheekB = new SolidBrush(WithAlpha(Color.FromArgb(255, 132, 174), alpha * blushAlpha)))
+            {
+                g.FillEllipse(cheekB, -r * 0.82f, r * 0.04f, r * 0.40f, r * 0.25f);
+                g.FillEllipse(cheekB, r * 0.42f, r * 0.04f, r * 0.40f, r * 0.25f);
+            }
+
+            // --- EYES (Tracking mouse cursor!) ---
+            float dx = clientMouse.X - cx;
+            float dy = clientMouse.Y - cy;
+            float dist = (float)Math.Sqrt(dx * dx + dy * dy);
+            float lookX = dist > 1f ? (dx / dist) * Math.Min(r * 0.12f, dist * 0.02f) : 0f;
+            float lookY = dist > 1f ? (dy / dist) * Math.Min(r * 0.09f, dist * 0.02f) : 0f;
+
+            float eyeY = (mascotIndex == 3) ? -r * 0.42f : -r * 0.14f;
+            float eyeOffX = r * 0.42f;
+            bool isSleepy = (!isExpanded && !pomoRunning && idleSeconds > 45f && happyTimer <= 0f);
+
+            using (Pen expPen = new Pen(WithAlpha(Color.FromArgb(45, 28, 42), alpha), Math.Max(1.5f, r * 0.10f)))
+            {
+                expPen.StartCap = LineCap.Round;
+                expPen.EndCap = LineCap.Round;
+
+                if (happyTimer > 0f)
+                {
+                    // Super happy ^ ^ curved eyes!
+                    g.DrawArc(expPen, -eyeOffX - r * 0.18f, eyeY - r * 0.12f, r * 0.36f, r * 0.28f, 195, 150);
+                    g.DrawArc(expPen, eyeOffX - r * 0.18f, eyeY - r * 0.12f, r * 0.36f, r * 0.28f, 195, 150);
+                }
+                else if (blinkProgress > 0f || isSleepy)
+                {
+                    // Closed / sleepy cute '-' lines
+                    g.DrawLine(expPen, -eyeOffX - r * 0.16f, eyeY, -eyeOffX + r * 0.16f, eyeY);
+                    g.DrawLine(expPen, eyeOffX - r * 0.16f, eyeY, eyeOffX + r * 0.16f, eyeY);
+                }
+                else
+                {
+                    // Big shiny boba eyes with white sparkle!
+                    float er = r * 0.19f;
+                    using (SolidBrush eyeB = new SolidBrush(WithAlpha(Color.FromArgb(38, 24, 38), alpha)))
+                    using (SolidBrush sparkB = new SolidBrush(WithAlpha(Color.White, alpha)))
+                    {
+                        g.FillEllipse(eyeB, -eyeOffX - er + lookX, eyeY - er * 1.08f + lookY, er * 2f, er * 2.16f);
+                        g.FillEllipse(eyeB, eyeOffX - er + lookX, eyeY - er * 1.08f + lookY, er * 2f, er * 2.16f);
+
+                        // Big top-left sparkle + tiny bottom-right sparkle
+                        float sr = er * 0.44f;
+                        g.FillEllipse(sparkB, -eyeOffX - er * 0.55f + lookX, eyeY - er * 0.65f + lookY, sr * 2f, sr * 2f);
+                        g.FillEllipse(sparkB, eyeOffX - er * 0.55f + lookX, eyeY - er * 0.65f + lookY, sr * 2f, sr * 2f);
+                    }
+                }
+
+                // --- CUTE MOUTH ('ω' cat/bunny/bear or cute smile for frog) ---
+                float mouthY = (mascotIndex == 3) ? r * 0.02f : r * 0.11f;
+                using (Pen mouthPen = new Pen(WithAlpha(Color.FromArgb(85, 45, 62), alpha), Math.Max(1.3f, r * 0.085f)))
+                {
+                    mouthPen.StartCap = LineCap.Round;
+                    mouthPen.EndCap = LineCap.Round;
+                    if (mascotIndex == 3)
+                    {
+                        g.DrawArc(mouthPen, -r * 0.24f, mouthY - r * 0.12f, r * 0.48f, r * 0.28f, 15, 150);
+                    }
+                    else
+                    {
+                        g.DrawArc(mouthPen, -r * 0.20f, mouthY - r * 0.06f, r * 0.20f, r * 0.18f, 10, 165);
+                        g.DrawArc(mouthPen, 0f, mouthY - r * 0.06f, r * 0.20f, r * 0.18f, 5, 165);
+                    }
+                }
+            }
+
+            // Cute tiny study glasses when Pomodoro Focus is running!
+            if (pomoRunning)
+            {
+                using (Pen glassPen = new Pen(WithAlpha(themes[themeIndex].Accent, alpha * 0.9f), Math.Max(1.2f, r * 0.075f)))
+                {
+                    float gr = r * 0.28f;
+                    g.DrawEllipse(glassPen, -eyeOffX - gr, eyeY - gr, gr * 2f, gr * 2f);
+                    g.DrawEllipse(glassPen, eyeOffX - gr, eyeY - gr, gr * 2f, gr * 2f);
+                    g.DrawLine(glassPen, -eyeOffX + gr, eyeY, eyeOffX - gr, eyeY);
+                }
+            }
+
+            g.Restore(state);
+        }
+
+        private void DrawParticles(Graphics g)
+        {
+            for (int i = 0; i < particles.Count; i++)
+            {
+                FloatingParticle p = particles[i];
+                float t = p.Life / p.MaxLife;
+                float a = (t < 0.2f) ? (t / 0.2f) : (1f - (t - 0.2f) / 0.8f);
+                a = Math.Max(0f, Math.Min(1f, a));
+                using (Font pf = new Font("Segoe UI Symbol", p.Size, FontStyle.Bold, GraphicsUnit.Point))
+                using (SolidBrush pb = new SolidBrush(WithAlpha(p.Color, a)))
+                {
+                    g.DrawString(p.Symbol, pf, pb, p.X, p.Y);
+                }
+            }
+        }
+
+        private static Color WithAlpha(Color c, float factor)
+        {
+            int a = (int)Math.Round(c.A * Math.Max(0f, Math.Min(1f, factor)));
+            return Color.FromArgb(a, c.R, c.G, c.B);
+        }
+
+        private void PushBitmapToLayeredWindow(Bitmap bmp)
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+
+            IntPtr screenDc = NativeMethods.GetDC(IntPtr.Zero);
+            IntPtr memDc = NativeMethods.CreateCompatibleDC(screenDc);
+            IntPtr hBitmap = IntPtr.Zero;
+            IntPtr oldBitmap = IntPtr.Zero;
+
+            try
+            {
+                hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
+                oldBitmap = NativeMethods.SelectObject(memDc, hBitmap);
+
+                NativeMethods.SIZE size = new NativeMethods.SIZE(bmp.Width, bmp.Height);
+                NativeMethods.POINT ptSrc = new NativeMethods.POINT(0, 0);
+                NativeMethods.POINT ptDst = new NativeMethods.POINT(Left, Top);
+                NativeMethods.BLENDFUNCTION blend = new NativeMethods.BLENDFUNCTION
+                {
+                    BlendOp = NativeMethods.AC_SRC_OVER,
+                    BlendFlags = 0,
+                    SourceConstantAlpha = 255,
+                    AlphaFormat = NativeMethods.AC_SRC_ALPHA
+                };
+
+                NativeMethods.UpdateLayeredWindow(
+                    Handle, screenDc, ref ptDst, ref size,
+                    memDc, ref ptSrc, 0, ref blend, NativeMethods.ULW_ALPHA);
+            }
+            finally
+            {
+                if (oldBitmap != IntPtr.Zero)
+                    NativeMethods.SelectObject(memDc, oldBitmap);
+                if (hBitmap != IntPtr.Zero)
+                    NativeMethods.DeleteObject(hBitmap);
+                if (memDc != IntPtr.Zero)
+                    NativeMethods.DeleteDC(memDc);
+                if (screenDc != IntPtr.Zero)
+                    NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (frameTimer != null) frameTimer.Dispose();
+                if (trayIcon != null)
+                {
+                    trayIcon.Visible = false;
+                    trayIcon.Dispose();
+                }
+                if (contextMenu != null) contextMenu.Dispose();
+                if (surfaceBmp != null) surfaceBmp.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    internal static class Program
+    {
+        [STAThread]
+        private static void Main()
+        {
+            bool createdNew;
+            using (Mutex mutex = new Mutex(true, "Local\\MochiNotchCuteWindowsWidget", out createdNew))
+            {
+                if (!createdNew)
+                {
+                    return;
+                }
+
+                NativeMethods.SetProcessDPIAware();
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new MochiNotchForm());
+            }
+        }
+    }
+}

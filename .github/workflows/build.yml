@@ -1,0 +1,23 @@
+name: Build MochiNotch EXE
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile MochiNotch.exe
+        shell: cmd
+        run: call build.bat
+
+      - name: Upload MochiNotch.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MochiNotch-Windows-EXE
+          path: MochiNotch.exe

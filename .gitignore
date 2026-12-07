@@ -1,0 +1,4 @@
+*.pdb
+*.user
+Thumbs.db
+.DS_Store
