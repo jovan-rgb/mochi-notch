@@ -288,6 +288,8 @@ namespace MochiNotch
         private volatile IntPtr cachedSelfHwnd = IntPtr.Zero;
         private volatile bool scannerStopping = false;
         private bool wasBrowserTucked = false;
+        private bool isBrowserPeekAwake = false;
+        private float topPeekHoverTimer = 0f;
         private Thread browserScannerThread;
 
         private static readonly HashSet<string> KnownBrowserProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -799,6 +801,7 @@ namespace MochiNotch
                 if (!isPerformingFileDragOut)
                 {
                     isDragOverShelf = true;
+                    isBrowserPeekAwake = true;
                     isExpanded = true;
                     activeTab = 1;
                     TriggerPetBounce(0.28f);
@@ -938,6 +941,7 @@ namespace MochiNotch
 
             if (!isExpanded)
             {
+                isBrowserPeekAwake = true;
                 isExpanded = true;
                 TriggerPetBounce(0.32f);
                 return;
@@ -1366,27 +1370,62 @@ namespace MochiNotch
             const float dt = 0.016f;
             animTime += dt;
 
-            // Check cursor proximity & Ctrl peek-dodge
+            // Check cursor proximity & Mini-Peek Strip wake when browser has many tabs
             Point screenMouse = Cursor.Position;
             Point clientMouse = PointToClient(screenMouse);
             bool insideBounds = IsPointInsideNotch(clientMouse.X, clientMouse.Y);
 
-            // Effective Browser Tab Auto-Hide (active when browser at top has many tabs & notch is not pinned/expanded)
-            bool effectiveBrowserHide = (browserHideMode >= 0) && detectedBrowserAutoHide && !isExpanded && !isPinned;
+            bool browserWantsMiniPeek = (browserHideMode >= 0) && detectedBrowserAutoHide && !isExpanded && !isPinned;
 
-            // Summon shortcut while auto-hidden for browser tabs: hold Alt + move cursor to top-center!
-            if (effectiveBrowserHide && ((ModifierKeys & Keys.Alt) == Keys.Alt))
+            if (browserWantsMiniPeek)
             {
-                if (Math.Abs(screenMouse.X - notchScreenCenterX) < Px(135) && screenMouse.Y <= monTopScreen + Px(30))
+                // Wake from 5.5px Mini-Peek Strip when cursor touches the top-center handle strip (or Alt+Top)
+                bool onTopHandle = (clientMouse.Y >= 0 && clientMouse.Y <= Px(8)) &&
+                                   (Math.Abs(clientMouse.X - canvasW * 0.5f) <= Px(60));
+                bool altSummon = ((ModifierKeys & Keys.Alt) == Keys.Alt) &&
+                                 (Math.Abs(screenMouse.X - notchScreenCenterX) < Px(135) && screenMouse.Y <= monTopScreen + Px(30));
+
+                if (altSummon)
                 {
+                    isBrowserPeekAwake = true;
                     isExpanded = true;
-                    effectiveBrowserHide = false;
-                    wasBrowserTucked = false;
-                    isSurfaceCleared = false;
-                    TriggerPetBounce(0.32f);
-                    SetSpeech("Cilukba! Panggil aku kapan aja pakai Alt / Tray~ (^ω^) ♥");
+                    TriggerPetBounce(0.30f);
+                }
+                else if (!isBrowserPeekAwake)
+                {
+                    if (onTopHandle)
+                    {
+                        topPeekHoverTimer += dt;
+                        if (topPeekHoverTimer >= 0.14f)
+                        {
+                            isBrowserPeekAwake = true;
+                            topPeekHoverTimer = 0f;
+                            TriggerPetBounce(0.22f);
+                        }
+                    }
+                    else
+                    {
+                        topPeekHoverTimer = 0f;
+                    }
+                }
+                else
+                {
+                    // Stay awake while cursor remains inside the hovered notch!
+                    if (!insideBounds)
+                    {
+                        isBrowserPeekAwake = false;
+                        topPeekHoverTimer = 0f;
+                    }
                 }
             }
+            else
+            {
+                topPeekHoverTimer = 0f;
+                if (!detectedBrowserAutoHide)
+                    isBrowserPeekAwake = false;
+            }
+
+            bool effectiveBrowserHide = browserWantsMiniPeek && !isBrowserPeekAwake;
 
             if (effectiveBrowserHide)
             {
@@ -1395,15 +1434,21 @@ namespace MochiNotch
             }
             else
             {
-                if (wasBrowserTucked)
+                if (wasBrowserTucked && !detectedBrowserAutoHide)
                 {
                     wasBrowserTucked = false;
-                    isSurfaceCleared = false;
                     TriggerPetBounce(0.28f);
                     SetSpeech("Cilukba! Tab browser sudah lega, aku muncul lagi~ (^ω^) ♥");
                 }
-                if (!insideBounds && isHovering) isHovering = false;
-                else if (insideBounds && !isHovering) { isHovering = true; idleSeconds = 0f; }
+                else if (isBrowserPeekAwake && browserWantsMiniPeek)
+                {
+                    isHovering = true;
+                }
+                else
+                {
+                    if (!insideBounds && isHovering) isHovering = false;
+                    else if (insideBounds && !isHovering) { isHovering = true; idleSeconds = 0f; }
+                }
             }
 
             if (!isHovering && !isExpanded)
@@ -1415,8 +1460,10 @@ namespace MochiNotch
             float targetW, targetH;
             if (effectiveBrowserHide)
             {
-                targetW = Px(140);
-                targetH = 0f;
+                // Sleek 104x5.5px Mini-Peek Handle at y=0..5.5px:
+                // Leaves browser tabs at y=6..40px 100% clickable, while touching/clicking/dropping files on y=0..5px wakes MochiNotch!
+                targetW = Px(104);
+                targetH = Px(5.5f);
             }
             else if (ctrlDodge)
             {
@@ -1626,21 +1673,6 @@ namespace MochiNotch
         private void RenderLayeredNotch(Point clientMouse, bool effectiveBrowserHide)
         {
             hitZones.Clear();
-
-            // When completely tucked for many browser tabs, make 100% of pixels alpha=0 so even y=0 is click-through!
-            if (effectiveBrowserHide && curH <= Px(2.2f))
-            {
-                if (!isSurfaceCleared)
-                {
-                    using (Graphics g = Graphics.FromImage(surfaceBmp))
-                    {
-                        g.Clear(Color.Transparent);
-                    }
-                    PushBitmapToLayeredWindow(surfaceBmp);
-                    isSurfaceCleared = true;
-                }
-                return;
-            }
             isSurfaceCleared = false;
 
             NotchTheme th = themes[themeIndex];
@@ -1655,14 +1687,17 @@ namespace MochiNotch
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
-                // Soft pastel outer aura shadow (kept tight so click-through outside stays crisp)
-                for (int layer = 3; layer >= 1; layer--)
+                // Omit outer shadow in Mini-Peek Strip mode (h <= 10px) so pixels below y=6px stay 100% alpha=0 click-through for browser tabs!
+                if (h > Px(10))
                 {
-                    int a = (4 - layer) * 10;
-                    using (GraphicsPath shadowPath = BuildNotchPath(cx, w, h, layer * Px(1.8f)))
-                    using (SolidBrush sb = new SolidBrush(Color.FromArgb(a, th.Accent.R / 3, th.Accent.G / 3, th.Accent.B / 3)))
+                    for (int layer = 3; layer >= 1; layer--)
                     {
-                        g.FillPath(sb, shadowPath);
+                        int a = (4 - layer) * 10;
+                        using (GraphicsPath shadowPath = BuildNotchPath(cx, w, h, layer * Px(1.8f)))
+                        using (SolidBrush sb = new SolidBrush(Color.FromArgb(a, th.Accent.R / 3, th.Accent.G / 3, th.Accent.B / 3)))
+                        {
+                            g.FillPath(sb, shadowPath);
+                        }
                     }
                 }
 
@@ -1679,7 +1714,18 @@ namespace MochiNotch
                     Region oldClip = g.Clip;
                     g.SetClip(mainPath, CombineMode.Intersect);
 
-                    if (h > Px(14))
+                    if (h <= Px(11))
+                    {
+                        // Cute glowing pastel center indicator line on the Mini-Peek Strip!
+                        float pillW = Math.Min(w * 0.46f, Px(44));
+                        RectangleF handlePill = new RectangleF(cx - pillW * 0.5f, h * 0.5f - Px(1.1f), pillW, Px(2.2f));
+                        using (GraphicsPath hp = BuildRoundRect(handlePill, Px(1.1f)))
+                        using (SolidBrush hb = new SolidBrush(th.Accent))
+                        {
+                            g.FillPath(hb, hp);
+                        }
+                    }
+                    else if (h > Px(14))
                     {
                         if (expandBlend < 0.35f)
                         {
@@ -2906,7 +2952,8 @@ namespace MochiNotch
                     int leftEdge = notchCompactLeft - PxI(38);  // +38px left buffer for '+' New Tab button!
                     int rightEdge = notchCompactRight + PxI(24);
 
-                    IntPtr browserHwnd = FindFrontmostBrowserAtTop(selfHwnd, centerX, topY);
+                    NativeMethods.RECT browserRect;
+                    IntPtr browserHwnd = FindFrontmostBrowserAtTop(selfHwnd, centerX, topY, out browserRect);
                     bool shouldHideNow = false;
                     int tabCount = 0;
 
@@ -2914,7 +2961,8 @@ namespace MochiNotch
                     {
                         bool overlapsNotch = false;
                         bool anyTabBounds = false;
-                        InspectBrowserTopTabs(browserHwnd, topY, leftEdge, rightEdge, out tabCount, out overlapsNotch, out anyTabBounds);
+                        InspectBrowserTopTabs(browserHwnd, browserRect, topY, leftEdge, rightEdge,
+                            out tabCount, out overlapsNotch, out anyTabBounds);
                         detectedBrowserTabCount = tabCount;
 
                         if (mode == 0) // Smart Auto: tabs reach notch OR >= 5 tabs
@@ -2960,9 +3008,10 @@ namespace MochiNotch
             }
         }
 
-        private IntPtr FindFrontmostBrowserAtTop(IntPtr selfHwnd, int probeX, int monTop)
+        private IntPtr FindFrontmostBrowserAtTop(IntPtr selfHwnd, int probeX, int monTop, out NativeMethods.RECT foundRect)
         {
             IntPtr foundBrowser = IntPtr.Zero;
+            NativeMethods.RECT matchedRect = new NativeMethods.RECT();
             int probeY = monTop + PxI(18);
             int maxTopAllowed = monTop + PxI(24);
             StringBuilder clsBuf = new StringBuilder(128);
@@ -2996,6 +3045,7 @@ namespace MochiNotch
                     if (wr.Top <= maxTopAllowed && IsBrowserWindow(hWnd, cls))
                     {
                         foundBrowser = hWnd;
+                        matchedRect = wr;
                     }
                     // Stop walking Z-order: this is the frontmost window at the notch position
                     return false;
@@ -3004,6 +3054,7 @@ namespace MochiNotch
                 return true;
             }, IntPtr.Zero);
 
+            foundRect = matchedRect;
             return foundBrowser;
         }
 
@@ -3038,95 +3089,211 @@ namespace MochiNotch
         }
 
         private void InspectBrowserTopTabs(
-            IntPtr browserHwnd, int monTop, int overlapLeft, int overlapRight,
+            IntPtr browserHwnd, NativeMethods.RECT browserRect,
+            int monTop, int overlapLeft, int overlapRight,
             out int tabCount, out bool overlapsNotch, out bool anyTabBounds)
         {
             tabCount = 0;
             overlapsNotch = false;
             anyTabBounds = false;
 
-            AutomationElement root = AutomationElement.FromHandle(browserHwnd);
-            if (root == null) return;
-
-            int budget = 320;
-            WalkTopBrowserChrome(root, 0, ref budget, monTop, overlapLeft, overlapRight,
-                ref tabCount, ref overlapsNotch, ref anyTabBounds);
-        }
-
-        private void WalkTopBrowserChrome(
-            AutomationElement el, int depth, ref int budget,
-            int monTop, int overlapLeft, int overlapRight,
-            ref int tabCount, ref bool overlapsNotch, ref bool anyTabBounds)
-        {
-            if (el == null || depth > 12 || budget <= 0) return;
-
-            TreeWalker walker = TreeWalker.ControlViewWalker;
-            AutomationElement child = null;
             try
             {
-                child = walker.GetFirstChild(el);
-            }
-            catch
-            {
-                return;
-            }
-
-            float maxChromeTop = monTop + Px(110);
-            float maxTabTop = monTop + Px(82);
-            float maxTabHeight = Px(74);
-
-            while (child != null && budget > 0)
-            {
-                budget--;
-                try
+                AutomationElement root = AutomationElement.FromHandle(browserHwnd);
+                if (root != null)
                 {
-                    ControlType ct = child.Current.ControlType;
-                    if (ct != ControlType.Document)
-                    {
-                        System.Windows.Rect r = child.Current.BoundingRectangle;
-                        bool hasRect = !r.IsEmpty &&
-                                       !double.IsNaN(r.Left) && !double.IsInfinity(r.Left) &&
-                                       (r.Width > 1.0 || r.Height > 1.0);
+                    TreeWalker walker = TreeWalker.ControlViewWalker;
+                    Queue<AutomationElement> queue = new Queue<AutomationElement>();
+                    Queue<int> depths = new Queue<int>();
+                    queue.Enqueue(root);
+                    depths.Enqueue(0);
 
-                        if (!hasRect || r.Top <= maxChromeTop)
+                    int visited = 0;
+                    float maxContainerTop = monTop + Px(96);
+                    float maxTabTop = monTop + Px(78);
+                    float maxTabHeight = Px(72);
+
+                    while (queue.Count > 0 && visited < 280)
+                    {
+                        AutomationElement cur = queue.Dequeue();
+                        int depth = depths.Dequeue();
+                        if (depth > 9) continue;
+
+                        AutomationElement child = null;
+                        try { child = walker.GetFirstChild(cur); } catch { continue; }
+
+                        while (child != null && visited < 280)
                         {
-                            if (ct == ControlType.TabItem)
+                            visited++;
+                            try
                             {
-                                // Count only horizontal top-bar tabs (ignores vertical sidebar tabs lower down)
-                                if (!hasRect || (r.Top <= maxTabTop && r.Height <= maxTabHeight))
+                                ControlType ct = child.Current.ControlType;
+                                if (ct != ControlType.Document)
                                 {
-                                    tabCount++;
-                                    if (hasRect)
+                                    System.Windows.Rect r = child.Current.BoundingRectangle;
+                                    bool hasRect = !r.IsEmpty &&
+                                                   !double.IsNaN(r.Left) && !double.IsInfinity(r.Left) &&
+                                                   (r.Width > 1.0 || r.Height > 1.0);
+
+                                    if (ct == ControlType.Tab)
                                     {
-                                        anyTabBounds = true;
-                                        if (r.Right >= overlapLeft && r.Left <= overlapRight)
+                                        // Directly inspect the browser's TabStrip container!
+                                        if (!hasRect || r.Top <= maxContainerTop)
                                         {
-                                            overlapsNotch = true;
+                                            CountTabItemsInStrip(child, maxTabTop, maxTabHeight, overlapLeft, overlapRight,
+                                                ref tabCount, ref overlapsNotch, ref anyTabBounds);
+                                        }
+                                    }
+                                    else if (ct == ControlType.TabItem)
+                                    {
+                                        if (!hasRect || (r.Top <= maxTabTop && r.Height <= maxTabHeight))
+                                        {
+                                            tabCount++;
+                                            if (hasRect)
+                                            {
+                                                anyTabBounds = true;
+                                                if (r.Right >= overlapLeft && r.Left <= overlapRight)
+                                                    overlapsNotch = true;
+                                            }
+                                        }
+                                    }
+                                    else if (!hasRect || r.Top <= maxContainerTop)
+                                    {
+                                        // Prune large web-content panes that start below the tab bar (Top >= monTop + 46, Height > 200)
+                                        bool isWebViewport = hasRect &&
+                                                             r.Top >= (monTop + Px(46)) &&
+                                                             r.Height > Px(200);
+                                        if (!isWebViewport)
+                                        {
+                                            queue.Enqueue(child);
+                                            depths.Enqueue(depth + 1);
                                         }
                                     }
                                 }
                             }
-                            else
+                            catch
                             {
-                                WalkTopBrowserChrome(child, depth + 1, ref budget, monTop, overlapLeft, overlapRight,
-                                    ref tabCount, ref overlapsNotch, ref anyTabBounds);
                             }
+
+                            try { child = walker.GetNextSibling(child); } catch { break; }
                         }
                     }
                 }
-                catch
-                {
-                    // Skip stale child node
-                }
+            }
+            catch
+            {
+            }
 
-                try
+            // Fallback visual detector when browser accessibility/UIA is disabled (tabCount == 0):
+            // Samples a tiny strip of the browser tab bar just outside the left edge of the compact notch.
+            if (tabCount == 0 && !isExpanded && (browserRect.Right - browserRect.Left) > PxI(500))
+            {
+                if (DetectVisualTabsNearNotch(browserRect, monTop))
                 {
-                    child = walker.GetNextSibling(child);
+                    overlapsNotch = true;
+                    anyTabBounds = true;
+                    tabCount = 6;
                 }
-                catch
+            }
+        }
+
+        private void CountTabItemsInStrip(
+            AutomationElement stripEl, float maxTabTop, float maxTabHeight,
+            int overlapLeft, int overlapRight,
+            ref int tabCount, ref bool overlapsNotch, ref bool anyTabBounds)
+        {
+            TreeWalker walker = TreeWalker.ControlViewWalker;
+            Queue<AutomationElement> q = new Queue<AutomationElement>();
+            q.Enqueue(stripEl);
+            int guard = 0;
+
+            while (q.Count > 0 && guard < 180)
+            {
+                AutomationElement cur = q.Dequeue();
+                AutomationElement ch = null;
+                try { ch = walker.GetFirstChild(cur); } catch { continue; }
+
+                while (ch != null && guard < 180)
                 {
-                    break;
+                    guard++;
+                    try
+                    {
+                        ControlType ct = ch.Current.ControlType;
+                        System.Windows.Rect r = ch.Current.BoundingRectangle;
+                        bool hasRect = !r.IsEmpty &&
+                                       !double.IsNaN(r.Left) && !double.IsInfinity(r.Left) &&
+                                       (r.Width > 1.0 || r.Height > 1.0);
+
+                        if (ct == ControlType.TabItem)
+                        {
+                            if (!hasRect || (r.Top <= maxTabTop && r.Height <= maxTabHeight))
+                            {
+                                tabCount++;
+                                if (hasRect)
+                                {
+                                    anyTabBounds = true;
+                                    if (r.Right >= overlapLeft && r.Left <= overlapRight)
+                                        overlapsNotch = true;
+                                }
+                            }
+                        }
+                        else if (ct != ControlType.Document && ct != ControlType.Button)
+                        {
+                            // Descend into TabGroup / Pane wrappers inside TabStrip
+                            q.Enqueue(ch);
+                        }
+                    }
+                    catch
+                    {
+                    }
+
+                    try { ch = walker.GetNextSibling(ch); } catch { break; }
                 }
+            }
+        }
+
+        private bool DetectVisualTabsNearNotch(NativeMethods.RECT browserRect, int monTop)
+        {
+            try
+            {
+                int sampleW = PxI(68);
+                int sampleH = Math.Max(6, PxI(8));
+                int sampleX = notchScreenCenterX - PxI(230);
+                int sampleY = Math.Max(monTop + PxI(13), browserRect.Top + PxI(13));
+
+                if (sampleX < browserRect.Left + PxI(120) || sampleX + sampleW > notchCompactLeft - PxI(16))
+                    return false;
+
+                using (Bitmap snap = new Bitmap(sampleW, sampleH, PixelFormat.Format32bppRgb))
+                {
+                    using (Graphics sg = Graphics.FromImage(snap))
+                    {
+                        sg.CopyFromScreen(sampleX, sampleY, 0, 0, new Size(sampleW, sampleH), CopyPixelOperation.SourceCopy);
+                    }
+
+                    int sharpEdges = 0;
+                    int[] rows = { 1, sampleH / 2, sampleH - 2 };
+                    for (int rIdx = 0; rIdx < rows.Length; rIdx++)
+                    {
+                        int y = Math.Max(0, Math.Min(sampleH - 1, rows[rIdx]));
+                        Color prev = snap.GetPixel(0, y);
+                        for (int x = 2; x < sampleW; x += 2)
+                        {
+                            Color cur = snap.GetPixel(x, y);
+                            int diff = Math.Abs(cur.R - prev.R) + Math.Abs(cur.G - prev.G) + Math.Abs(cur.B - prev.B);
+                            if (diff > 48)
+                                sharpEdges++;
+                            prev = cur;
+                        }
+                    }
+
+                    // Empty browser titlebar is flat uniform color (0..2 edges); tab text/icons/dividers produce 10+ sharp edges
+                    return sharpEdges >= 10;
+                }
+            }
+            catch
+            {
+                return false;
             }
         }
 

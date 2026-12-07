@@ -21,7 +21,7 @@ namespace MochiNotchSetup
     {
         public const string AppId = "MochiNotch";
         public const string AppDisplayName = "MochiNotch - Cute Windows Notch";
-        public const string AppVersion = "1.2.0";
+        public const string AppVersion = "1.2.1";
         public const string AppPublisher = "MochiNotch";
         public const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MochiNotch";
         public const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
