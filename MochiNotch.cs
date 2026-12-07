@@ -17,7 +17,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet & File Shelf Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
 
 namespace MochiNotch
 {
@@ -157,6 +157,9 @@ namespace MochiNotch
 
         [DllImport("user32.dll")]
         public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
         [DllImport("user32.dll")]
         public static extern bool IsWindowVisible(IntPtr hWnd);
@@ -588,7 +591,7 @@ namespace MochiNotch
             }
             menu.Items.Add(themeMenu);
 
-            ToolStripMenuItem browserMenu = new ToolStripMenuItem("• Auto-Hide Saat Banyak Tab Browser");
+            ToolStripMenuItem browserMenu = new ToolStripMenuItem("• Auto-Hide Saat Banyak Tab (Semua Aplikasi)");
             string[] modeNames =
             {
                 "Otomatis (Tab Menyentuh Notch / >= 5 Tab)",
@@ -596,7 +599,7 @@ namespace MochiNotch
                 "Sedang (Mulai >= 5 Tab)",
                 "Banyak (Mulai >= 8 Tab)",
                 "Hanya Saat Tab Menyentuh Area Notch",
-                "Matikan Auto-Hide Browser"
+                "Matikan Auto-Hide Tab"
             };
             int[] modeValues = { 0, 1, 2, 3, 4, -1 };
             List<ToolStripMenuItem> modeItems = new List<ToolStripMenuItem>();
@@ -1438,7 +1441,7 @@ namespace MochiNotch
                 {
                     wasBrowserTucked = false;
                     TriggerPetBounce(0.28f);
-                    SetSpeech("Cilukba! Tab browser sudah lega, aku muncul lagi~ (^ω^) ♥");
+                    SetSpeech("Cilukba! Area tab sudah lega, aku muncul lagi~ (^ω^) ♥");
                 }
                 else if (isBrowserPeekAwake && browserWantsMiniPeek)
                 {
@@ -2952,16 +2955,16 @@ namespace MochiNotch
                     int leftEdge = notchCompactLeft - PxI(38);  // +38px left buffer for '+' New Tab button!
                     int rightEdge = notchCompactRight + PxI(24);
 
-                    NativeMethods.RECT browserRect;
-                    IntPtr browserHwnd = FindFrontmostBrowserAtTop(selfHwnd, centerX, topY, out browserRect);
+                    NativeMethods.RECT topWinRect;
+                    IntPtr topAppHwnd = FindFrontmostTopWindow(selfHwnd, centerX, topY, out topWinRect);
                     bool shouldHideNow = false;
                     int tabCount = 0;
 
-                    if (browserHwnd != IntPtr.Zero)
+                    if (topAppHwnd != IntPtr.Zero)
                     {
                         bool overlapsNotch = false;
                         bool anyTabBounds = false;
-                        InspectBrowserTopTabs(browserHwnd, browserRect, topY, leftEdge, rightEdge,
+                        InspectWindowTopTabs(topAppHwnd, topWinRect, topY, leftEdge, rightEdge,
                             out tabCount, out overlapsNotch, out anyTabBounds);
                         detectedBrowserTabCount = tabCount;
 
@@ -3008,12 +3011,12 @@ namespace MochiNotch
             }
         }
 
-        private IntPtr FindFrontmostBrowserAtTop(IntPtr selfHwnd, int probeX, int monTop, out NativeMethods.RECT foundRect)
+        private IntPtr FindFrontmostTopWindow(IntPtr selfHwnd, int probeX, int monTop, out NativeMethods.RECT foundRect)
         {
-            IntPtr foundBrowser = IntPtr.Zero;
+            IntPtr foundHwnd = IntPtr.Zero;
             NativeMethods.RECT matchedRect = new NativeMethods.RECT();
             int probeY = monTop + PxI(18);
-            int maxTopAllowed = monTop + PxI(24);
+            int maxTopAllowed = monTop + PxI(26);
             StringBuilder clsBuf = new StringBuilder(128);
 
             NativeMethods.EnumWindows((hWnd, lParam) =>
@@ -3031,20 +3034,21 @@ namespace MochiNotch
 
                 NativeMethods.RECT wr;
                 if (!NativeMethods.GetWindowRect(hWnd, out wr)) return true;
-                if ((wr.Right - wr.Left) < 240 || (wr.Bottom - wr.Top) < 140) return true;
+                if ((wr.Right - wr.Left) < 260 || (wr.Bottom - wr.Top) < 140) return true;
 
                 clsBuf.Length = 0;
                 NativeMethods.GetClassName(hWnd, clsBuf, clsBuf.Capacity);
                 string cls = clsBuf.ToString();
+                // Ignore Desktop Wallpaper & Windows Taskbar shells
                 if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd")
                     return true;
 
-                // Check if this visible normal window covers the top-center notch zone
+                // Frontmost visible application window covering the top-center notch zone (any app: Browser, File Explorer, Terminal, Notepad, IDE, etc.)
                 if (probeX >= wr.Left && probeX <= wr.Right && probeY >= wr.Top && probeY <= wr.Bottom)
                 {
-                    if (wr.Top <= maxTopAllowed && IsBrowserWindow(hWnd, cls))
+                    if (wr.Top <= maxTopAllowed)
                     {
-                        foundBrowser = hWnd;
+                        foundHwnd = hWnd;
                         matchedRect = wr;
                     }
                     // Stop walking Z-order: this is the frontmost window at the notch position
@@ -3055,41 +3059,11 @@ namespace MochiNotch
             }, IntPtr.Zero);
 
             foundRect = matchedRect;
-            return foundBrowser;
+            return foundHwnd;
         }
 
-        private static bool IsBrowserWindow(IntPtr hWnd, string className)
-        {
-            if (className == "MozillaWindowClass")
-                return true;
-
-            uint pid;
-            NativeMethods.GetWindowThreadProcessId(hWnd, out pid);
-            if (pid == 0) return false;
-
-            IntPtr hProc = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-            if (hProc == IntPtr.Zero) return false;
-
-            try
-            {
-                StringBuilder exeBuf = new StringBuilder(512);
-                int size = exeBuf.Capacity;
-                if (NativeMethods.QueryFullProcessImageName(hProc, 0, exeBuf, ref size))
-                {
-                    string procName = Path.GetFileNameWithoutExtension(exeBuf.ToString());
-                    return !string.IsNullOrEmpty(procName) && KnownBrowserProcesses.Contains(procName);
-                }
-            }
-            finally
-            {
-                NativeMethods.CloseHandle(hProc);
-            }
-
-            return false;
-        }
-
-        private void InspectBrowserTopTabs(
-            IntPtr browserHwnd, NativeMethods.RECT browserRect,
+        private void InspectWindowTopTabs(
+            IntPtr appHwnd, NativeMethods.RECT winRect,
             int monTop, int overlapLeft, int overlapRight,
             out int tabCount, out bool overlapsNotch, out bool anyTabBounds)
         {
@@ -3097,102 +3071,186 @@ namespace MochiNotch
             overlapsNotch = false;
             anyTabBounds = false;
 
+            // Pass 1: Inspect top-level window UIA hierarchy (Chrome, Edge, Firefox, Brave, WPF, Electron, Qt, etc.)
             try
             {
-                AutomationElement root = AutomationElement.FromHandle(browserHwnd);
+                AutomationElement root = AutomationElement.FromHandle(appHwnd);
                 if (root != null)
                 {
-                    TreeWalker walker = TreeWalker.ControlViewWalker;
-                    Queue<AutomationElement> queue = new Queue<AutomationElement>();
-                    Queue<int> depths = new Queue<int>();
-                    queue.Enqueue(root);
-                    depths.Enqueue(0);
-
-                    int visited = 0;
-                    float maxContainerTop = monTop + Px(96);
-                    float maxTabTop = monTop + Px(78);
-                    float maxTabHeight = Px(72);
-
-                    while (queue.Count > 0 && visited < 280)
-                    {
-                        AutomationElement cur = queue.Dequeue();
-                        int depth = depths.Dequeue();
-                        if (depth > 9) continue;
-
-                        AutomationElement child = null;
-                        try { child = walker.GetFirstChild(cur); } catch { continue; }
-
-                        while (child != null && visited < 280)
-                        {
-                            visited++;
-                            try
-                            {
-                                ControlType ct = child.Current.ControlType;
-                                if (ct != ControlType.Document)
-                                {
-                                    System.Windows.Rect r = child.Current.BoundingRectangle;
-                                    bool hasRect = !r.IsEmpty &&
-                                                   !double.IsNaN(r.Left) && !double.IsInfinity(r.Left) &&
-                                                   (r.Width > 1.0 || r.Height > 1.0);
-
-                                    if (ct == ControlType.Tab)
-                                    {
-                                        // Directly inspect the browser's TabStrip container!
-                                        if (!hasRect || r.Top <= maxContainerTop)
-                                        {
-                                            CountTabItemsInStrip(child, maxTabTop, maxTabHeight, overlapLeft, overlapRight,
-                                                ref tabCount, ref overlapsNotch, ref anyTabBounds);
-                                        }
-                                    }
-                                    else if (ct == ControlType.TabItem)
-                                    {
-                                        if (!hasRect || (r.Top <= maxTabTop && r.Height <= maxTabHeight))
-                                        {
-                                            tabCount++;
-                                            if (hasRect)
-                                            {
-                                                anyTabBounds = true;
-                                                if (r.Right >= overlapLeft && r.Left <= overlapRight)
-                                                    overlapsNotch = true;
-                                            }
-                                        }
-                                    }
-                                    else if (!hasRect || r.Top <= maxContainerTop)
-                                    {
-                                        // Prune large web-content panes that start below the tab bar (Top >= monTop + 46, Height > 200)
-                                        bool isWebViewport = hasRect &&
-                                                             r.Top >= (monTop + Px(46)) &&
-                                                             r.Height > Px(200);
-                                        if (!isWebViewport)
-                                        {
-                                            queue.Enqueue(child);
-                                            depths.Enqueue(depth + 1);
-                                        }
-                                    }
-                                }
-                            }
-                            catch
-                            {
-                            }
-
-                            try { child = walker.GetNextSibling(child); } catch { break; }
-                        }
-                    }
+                    InspectAutomationRootForTopTabs(root, monTop, overlapLeft, overlapRight,
+                        ref tabCount, ref overlapsNotch, ref anyTabBounds);
                 }
             }
             catch
             {
             }
 
-            // Fallback visual detector when browser accessibility/UIA is disabled (tabCount == 0):
-            // Samples a tiny strip of the browser tab bar just outside the left edge of the compact notch.
-            if (tabCount == 0 && !isExpanded && (browserRect.Right - browserRect.Left) > PxI(500))
+            // Pass 2: Inspect top-strip Child HWNDs (crosses WinUI 3 / XAML Islands boundary in Windows 11 File Explorer, Notepad, Windows Terminal!)
+            if (tabCount == 0)
             {
-                if (DetectVisualTabsNearNotch(browserRect, monTop))
+                try
+                {
+                    List<IntPtr> topChildHwnds = new List<IntPtr>();
+                    int maxChildTop = monTop + PxI(64);
+                    int maxChildHeight = PxI(135);
+
+                    NativeMethods.EnumChildWindows(appHwnd, (childHwnd, lParam) =>
+                    {
+                        if (childHwnd == IntPtr.Zero || !NativeMethods.IsWindowVisible(childHwnd))
+                            return true;
+
+                        NativeMethods.RECT cr;
+                        if (!NativeMethods.GetWindowRect(childHwnd, out cr))
+                            return true;
+
+                        int cw = cr.Right - cr.Left;
+                        int ch = cr.Bottom - cr.Top;
+                        if (cw >= PxI(180) && ch >= PxI(20) && ch <= maxChildHeight && cr.Top <= maxChildTop)
+                        {
+                            topChildHwnds.Add(childHwnd);
+                            if (topChildHwnds.Count >= 10)
+                                return false;
+                        }
+                        return true;
+                    }, IntPtr.Zero);
+
+                    for (int i = 0; i < topChildHwnds.Count; i++)
+                    {
+                        try
+                        {
+                            AutomationElement childRoot = AutomationElement.FromHandle(topChildHwnds[i]);
+                            if (childRoot != null)
+                            {
+                                int subCount = 0;
+                                bool subOverlap = false;
+                                bool subBounds = false;
+                                InspectAutomationRootForTopTabs(childRoot, monTop, overlapLeft, overlapRight,
+                                    ref subCount, ref subOverlap, ref subBounds);
+                                if (subCount > tabCount)
+                                {
+                                    tabCount = subCount;
+                                    overlapsNotch = overlapsNotch || subOverlap;
+                                    anyTabBounds = anyTabBounds || subBounds;
+                                }
+                                else if (subOverlap)
+                                {
+                                    overlapsNotch = true;
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            // Pass 3: Two-Zone Visual Titlebar Tab-Strip Fallback (for custom Direct2D/OpenGL/non-UIA tabbed apps)
+            if (tabCount == 0 && !isExpanded && (winRect.Right - winRect.Left) > PxI(560))
+            {
+                if (DetectVisualTopTabsUniversal(winRect, monTop))
                 {
                     overlapsNotch = true;
                     anyTabBounds = true;
                     tabCount = 6;
+                }
+            }
+        }
+
+        private void InspectAutomationRootForTopTabs(
+            AutomationElement root, int monTop, int overlapLeft, int overlapRight,
+            ref int tabCount, ref bool overlapsNotch, ref bool anyTabBounds)
+        {
+            TreeWalker walker = TreeWalker.ControlViewWalker;
+            Queue<AutomationElement> queue = new Queue<AutomationElement>();
+            Queue<int> depths = new Queue<int>();
+            queue.Enqueue(root);
+            depths.Enqueue(0);
+
+            int visited = 0;
+            float maxContainerTop = monTop + Px(88);
+            float maxTabTop = monTop + Px(64);
+            float maxTabHeight = Px(68);
+
+            // Check root itself in case childHwnd IS a Tab control directly
+            try
+            {
+                if (root.Current.ControlType == ControlType.Tab)
+                {
+                    CountTabItemsInStrip(root, maxTabTop, maxTabHeight, overlapLeft, overlapRight,
+                        ref tabCount, ref overlapsNotch, ref anyTabBounds);
+                    if (tabCount > 0) return;
+                }
+            }
+            catch
+            {
+            }
+
+            while (queue.Count > 0 && visited < 260)
+            {
+                AutomationElement cur = queue.Dequeue();
+                int depth = depths.Dequeue();
+                if (depth > 9) continue;
+
+                AutomationElement child = null;
+                try { child = walker.GetFirstChild(cur); } catch { continue; }
+
+                while (child != null && visited < 260)
+                {
+                    visited++;
+                    try
+                    {
+                        ControlType ct = child.Current.ControlType;
+                        if (ct != ControlType.Document && ct != ControlType.List && ct != ControlType.DataGrid && ct != ControlType.Tree)
+                        {
+                            System.Windows.Rect r = child.Current.BoundingRectangle;
+                            bool hasRect = !r.IsEmpty &&
+                                           !double.IsNaN(r.Left) && !double.IsInfinity(r.Left) &&
+                                           (r.Width > 1.0 || r.Height > 1.0);
+
+                            if (ct == ControlType.Tab)
+                            {
+                                if (!hasRect || r.Top <= maxContainerTop)
+                                {
+                                    CountTabItemsInStrip(child, maxTabTop, maxTabHeight, overlapLeft, overlapRight,
+                                        ref tabCount, ref overlapsNotch, ref anyTabBounds);
+                                }
+                            }
+                            else if (ct == ControlType.TabItem)
+                            {
+                                if (!hasRect || (r.Top <= maxTabTop && r.Height <= maxTabHeight))
+                                {
+                                    tabCount++;
+                                    if (hasRect)
+                                    {
+                                        anyTabBounds = true;
+                                        if (r.Right >= overlapLeft && r.Left <= overlapRight)
+                                            overlapsNotch = true;
+                                    }
+                                }
+                            }
+                            else if (!hasRect || r.Top <= maxContainerTop)
+                            {
+                                // Prune large body content panes starting below the top tab strip (e.g. Explorer folder file view or web viewport)
+                                bool isBodyPane = hasRect &&
+                                                  r.Top >= (monTop + Px(48)) &&
+                                                  r.Height > Px(180);
+                                if (!isBodyPane)
+                                {
+                                    queue.Enqueue(child);
+                                    depths.Enqueue(depth + 1);
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+
+                    try { child = walker.GetNextSibling(child); } catch { break; }
                 }
             }
         }
@@ -3239,7 +3297,6 @@ namespace MochiNotch
                         }
                         else if (ct != ControlType.Document && ct != ControlType.Button)
                         {
-                            // Descend into TabGroup / Pane wrappers inside TabStrip
                             q.Enqueue(ch);
                         }
                     }
@@ -3252,48 +3309,59 @@ namespace MochiNotch
             }
         }
 
-        private bool DetectVisualTabsNearNotch(NativeMethods.RECT browserRect, int monTop)
+        private bool DetectVisualTopTabsUniversal(NativeMethods.RECT winRect, int monTop)
         {
             try
             {
                 int sampleW = PxI(68);
                 int sampleH = Math.Max(6, PxI(8));
-                int sampleX = notchScreenCenterX - PxI(230);
-                int sampleY = Math.Max(monTop + PxI(13), browserRect.Top + PxI(13));
+                int sampleY = Math.Max(monTop + PxI(13), winRect.Top + PxI(13));
 
-                if (sampleX < browserRect.Left + PxI(120) || sampleX + sampleW > notchCompactLeft - PxI(16))
+                // Zone 1: Left-middle tab strip (ensures continuous tab strip from left, ignoring centered single window titles!)
+                int zone1X = winRect.Left + PxI(240);
+                // Zone 2: Just to the left of the compact notch (detects when tabs actually reach near the notch!)
+                int zone2X = notchCompactLeft - PxI(92);
+
+                if (zone2X <= zone1X + sampleW + PxI(10) || zone2X + sampleW > notchCompactLeft - PxI(16))
                     return false;
 
-                using (Bitmap snap = new Bitmap(sampleW, sampleH, PixelFormat.Format32bppRgb))
-                {
-                    using (Graphics sg = Graphics.FromImage(snap))
-                    {
-                        sg.CopyFromScreen(sampleX, sampleY, 0, 0, new Size(sampleW, sampleH), CopyPixelOperation.SourceCopy);
-                    }
+                int edges1 = CountHorizontalSharpEdges(zone1X, sampleY, sampleW, sampleH);
+                if (edges1 < 10) return false;
 
-                    int sharpEdges = 0;
-                    int[] rows = { 1, sampleH / 2, sampleH - 2 };
-                    for (int rIdx = 0; rIdx < rows.Length; rIdx++)
-                    {
-                        int y = Math.Max(0, Math.Min(sampleH - 1, rows[rIdx]));
-                        Color prev = snap.GetPixel(0, y);
-                        for (int x = 2; x < sampleW; x += 2)
-                        {
-                            Color cur = snap.GetPixel(x, y);
-                            int diff = Math.Abs(cur.R - prev.R) + Math.Abs(cur.G - prev.G) + Math.Abs(cur.B - prev.B);
-                            if (diff > 48)
-                                sharpEdges++;
-                            prev = cur;
-                        }
-                    }
-
-                    // Empty browser titlebar is flat uniform color (0..2 edges); tab text/icons/dividers produce 10+ sharp edges
-                    return sharpEdges >= 10;
-                }
+                int edges2 = CountHorizontalSharpEdges(zone2X, sampleY, sampleW, sampleH);
+                return edges2 >= 10;
             }
             catch
             {
                 return false;
+            }
+        }
+
+        private static int CountHorizontalSharpEdges(int x, int y, int w, int h)
+        {
+            using (Bitmap snap = new Bitmap(w, h, PixelFormat.Format32bppRgb))
+            {
+                using (Graphics sg = Graphics.FromImage(snap))
+                {
+                    sg.CopyFromScreen(x, y, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
+                }
+
+                int sharpEdges = 0;
+                int[] rows = { 1, h / 2, h - 2 };
+                for (int rIdx = 0; rIdx < rows.Length; rIdx++)
+                {
+                    int ry = Math.Max(0, Math.Min(h - 1, rows[rIdx]));
+                    Color prev = snap.GetPixel(0, ry);
+                    for (int rx = 2; rx < w; rx += 2)
+                    {
+                        Color cur = snap.GetPixel(rx, ry);
+                        int diff = Math.Abs(cur.R - prev.R) + Math.Abs(cur.G - prev.G) + Math.Abs(cur.B - prev.B);
+                        if (diff > 48)
+                            sharpEdges++;
+                        prev = cur;
+                    }
+                }
+                return sharpEdges;
             }
         }
 
