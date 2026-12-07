@@ -1338,7 +1338,7 @@ namespace MochiNotch
             using (GraphicsPath mp = BuildRoundRect(musicCard, Px(14)))
             using (SolidBrush mb = new SolidBrush(WithAlpha(th.CardBg, alpha)))
             {
-                g.FillPath(mp, mb);
+                g.FillPath(mb, mp);
             }
 
             // Cute Spinning Vinyl Disc
