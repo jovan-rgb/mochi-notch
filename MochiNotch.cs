@@ -1,5 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Collections.Specialized;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -13,9 +15,9 @@ using System.Windows.Automation;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
-[assembly: AssemblyDescription("Cute Dynamic Island & Kawaii Pet Notch Widget for Windows")]
+[assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet & File Shelf Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
 
 namespace MochiNotch
 {
@@ -231,6 +233,24 @@ namespace MochiNotch
         }
     }
 
+    internal sealed class DroppedFileItem : IDisposable
+    {
+        public string FilePath;
+        public string DisplayName;
+        public string SizeText;
+        public bool IsDirectory;
+        public Bitmap CachedIcon;
+
+        public void Dispose()
+        {
+            if (CachedIcon != null)
+            {
+                CachedIcon.Dispose();
+                CachedIcon = null;
+            }
+        }
+    }
+
     public sealed class MochiNotchForm : Form
     {
         // UI Scale
@@ -285,8 +305,17 @@ namespace MochiNotch
         private int themeIndex = 0;
         private readonly NotchTheme[] themes;
 
-        // Tabs: 0 = Musik & Mood, 1 = Fokus Timer, 2 = Sistem PC
+        // Tabs: 0 = Musik & Mood, 1 = Drop File Sementara, 2 = Fokus Timer, 3 = Sistem PC
         private int activeTab = 0;
+
+        // Temporary File Drop Shelf ("Kantong File Sementara")
+        private readonly List<DroppedFileItem> droppedFiles = new List<DroppedFileItem>();
+        private int shelfScrollRow = 0;
+        private bool isDragOverShelf = false;
+        private bool isPerformingFileDragOut = false;
+        private bool isShowingFileDialog = false;
+        private string pendingDragZoneId = null;
+        private Point pendingDragStartPt = Point.Empty;
 
         // Cute Pet animation states
         private float animTime = 0f;
@@ -357,8 +386,8 @@ namespace MochiNotch
                 S = Math.Max(1.0f, g.DpiX / 96.0f);
             }
 
-            canvasW = PxI(484);
-            canvasH = PxI(256);
+            canvasW = PxI(508);
+            canvasH = PxI(264);
             surfaceBmp = new Bitmap(canvasW, canvasH, PixelFormat.Format32bppArgb);
 
             themes = new NotchTheme[]
@@ -424,6 +453,7 @@ namespace MochiNotch
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             TopMost = true;
+            AllowDrop = true;
             StartPosition = FormStartPosition.Manual;
             Text = "MochiNotch";
 
@@ -754,9 +784,86 @@ namespace MochiNotch
         protected override void OnDeactivate(EventArgs e)
         {
             base.OnDeactivate(e);
-            if (isExpanded && !isPinned)
+            if (isExpanded && !isPinned && !isPerformingFileDragOut && !isShowingFileDialog)
             {
                 isExpanded = false;
+            }
+        }
+
+        protected override void OnDragEnter(DragEventArgs drgevent)
+        {
+            base.OnDragEnter(drgevent);
+            if (drgevent.Data != null && drgevent.Data.GetDataPresent(DataFormats.FileDrop))
+            {
+                drgevent.Effect = DragDropEffects.Copy;
+                if (!isPerformingFileDragOut)
+                {
+                    isDragOverShelf = true;
+                    isExpanded = true;
+                    activeTab = 1;
+                    TriggerPetBounce(0.28f);
+                    SetSpeech("Sini lepas filenya, aku simpenin sementara~ (^ω^) ♥");
+                }
+            }
+            else
+            {
+                drgevent.Effect = DragDropEffects.None;
+            }
+        }
+
+        protected override void OnDragOver(DragEventArgs drgevent)
+        {
+            base.OnDragOver(drgevent);
+            if (drgevent.Data != null && drgevent.Data.GetDataPresent(DataFormats.FileDrop))
+            {
+                drgevent.Effect = DragDropEffects.Copy;
+            }
+            else
+            {
+                drgevent.Effect = DragDropEffects.None;
+            }
+        }
+
+        protected override void OnDragLeave(EventArgs e)
+        {
+            base.OnDragLeave(e);
+            isDragOverShelf = false;
+        }
+
+        protected override void OnDragDrop(DragEventArgs drgevent)
+        {
+            base.OnDragDrop(drgevent);
+            isDragOverShelf = false;
+            if (isPerformingFileDragOut) return;
+
+            if (drgevent.Data != null && drgevent.Data.GetDataPresent(DataFormats.FileDrop))
+            {
+                string[] paths = drgevent.Data.GetData(DataFormats.FileDrop) as string[];
+                if (paths != null && paths.Length > 0)
+                {
+                    int added = AddDroppedFiles(paths);
+                    isExpanded = true;
+                    activeTab = 1;
+                    happyTimer = 1.6f;
+                    TriggerPetBounce(0.38f);
+                    SpawnHearts(7);
+                    SetSpeech(added > 0
+                        ? "Asyik! " + droppedFiles.Count + " file tersimpan di kantong sementara~ ♥"
+                        : "File ini sudah ada di kantong sementara yaa~ ♪");
+                }
+            }
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            if (isExpanded && activeTab == 1 && droppedFiles.Count > 4)
+            {
+                int totalRows = (droppedFiles.Count + 1) / 2;
+                int maxRow = Math.Max(0, totalRows - 2);
+                shelfScrollRow += (e.Delta > 0) ? -1 : 1;
+                if (shelfScrollRow < 0) shelfScrollRow = 0;
+                if (shelfScrollRow > maxRow) shelfScrollRow = maxRow;
             }
         }
 
@@ -765,6 +872,19 @@ namespace MochiNotch
             base.OnMouseMove(e);
             localMouse = new PointF(e.X, e.Y);
             idleSeconds = 0f;
+
+            if (pendingDragZoneId != null && (e.Button & MouseButtons.Left) == MouseButtons.Left)
+            {
+                float dx = e.X - pendingDragStartPt.X;
+                float dy = e.Y - pendingDragStartPt.Y;
+                if ((dx * dx + dy * dy) >= Px(5f) * Px(5f))
+                {
+                    string dragId = pendingDragZoneId;
+                    pendingDragZoneId = null;
+                    StartShelfDragOut(dragId);
+                    return;
+                }
+            }
 
             if (isDraggingNotch)
             {
@@ -826,6 +946,12 @@ namespace MochiNotch
             // Handle expanded hit zones
             if (hoveredZoneId != null)
             {
+                if (hoveredZoneId == "shelf_drag_all" || hoveredZoneId.StartsWith("shelf_item_"))
+                {
+                    pendingDragZoneId = hoveredZoneId;
+                    pendingDragStartPt = e.Location;
+                    return;
+                }
                 HandleZoneClick(hoveredZoneId);
             }
         }
@@ -834,6 +960,29 @@ namespace MochiNotch
         {
             base.OnMouseUp(e);
             isDraggingNotch = false;
+
+            if (pendingDragZoneId != null && e.Button == MouseButtons.Left)
+            {
+                string clickId = pendingDragZoneId;
+                pendingDragZoneId = null;
+                if (clickId == "shelf_drag_all")
+                {
+                    SetSpeech("Tahan & tarik tombol 'Tarik Semua' ke aplikasi tujuan yaa~ ♥");
+                }
+                else if (clickId.StartsWith("shelf_item_"))
+                {
+                    int idx;
+                    if (int.TryParse(clickId.Substring("shelf_item_".Length), out idx) &&
+                        idx >= 0 && idx < droppedFiles.Count)
+                    {
+                        RevealInExplorer(droppedFiles[idx].FilePath);
+                    }
+                }
+            }
+            else
+            {
+                pendingDragZoneId = null;
+            }
         }
 
         private void HandleZoneClick(string id)
@@ -871,7 +1020,28 @@ namespace MochiNotch
                     break;
                 case "tab_2":
                     activeTab = 2;
+                    break;
+                case "tab_3":
+                    activeTab = 3;
                     SampleSystemStats();
+                    break;
+                case "shelf_add":
+                    OpenAddFilesDialog();
+                    break;
+                case "shelf_copy":
+                    CopyShelfFilesToClipboard();
+                    break;
+                case "shelf_clear":
+                    ClearShelfFiles();
+                    break;
+                case "shelf_prev_page":
+                    if (shelfScrollRow > 0) shelfScrollRow--;
+                    break;
+                case "shelf_next_page":
+                    {
+                        int maxR = Math.Max(0, ((droppedFiles.Count + 1) / 2) - 2);
+                        if (shelfScrollRow < maxR) shelfScrollRow++;
+                    }
                     break;
                 case "media_prev":
                     NativeMethods.TapKey(NativeMethods.VK_MEDIA_PREV_TRACK);
@@ -938,6 +1108,243 @@ namespace MochiNotch
                     pomoRemainSec = pomoTotalSec;
                     pomoLabel = "Santai";
                     break;
+                default:
+                    if (id != null && id.StartsWith("shelf_rm_"))
+                    {
+                        int rmIdx;
+                        if (int.TryParse(id.Substring("shelf_rm_".Length), out rmIdx))
+                        {
+                            RemoveShelfFileAt(rmIdx);
+                        }
+                    }
+                    break;
+            }
+        }
+
+        private int AddDroppedFiles(string[] paths)
+        {
+            int added = 0;
+            foreach (string rawPath in paths)
+            {
+                if (string.IsNullOrEmpty(rawPath)) continue;
+                bool isDir = Directory.Exists(rawPath);
+                bool isFile = !isDir && File.Exists(rawPath);
+                if (!isDir && !isFile) continue;
+
+                bool exists = false;
+                for (int i = 0; i < droppedFiles.Count; i++)
+                {
+                    if (string.Equals(droppedFiles[i].FilePath, rawPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (exists) continue;
+
+                string name = Path.GetFileName(rawPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (string.IsNullOrEmpty(name)) name = rawPath;
+
+                string sizeText = "Folder";
+                Bitmap iconBmp = null;
+
+                if (isFile)
+                {
+                    try
+                    {
+                        long len = new FileInfo(rawPath).Length;
+                        if (len < 1024) sizeText = len + " B";
+                        else if (len < 1024 * 1024) sizeText = string.Format("{0:0.0} KB", len / 1024.0);
+                        else if (len < 1024L * 1024L * 1024L) sizeText = string.Format("{0:0.0} MB", len / (1024.0 * 1024.0));
+                        else sizeText = string.Format("{0:0.00} GB", len / (1024.0 * 1024.0 * 1024.0));
+                    }
+                    catch
+                    {
+                        sizeText = "File";
+                    }
+
+                    try
+                    {
+                        using (Icon assoc = Icon.ExtractAssociatedIcon(rawPath))
+                        {
+                            if (assoc != null)
+                            {
+                                iconBmp = new Bitmap(24, 24, PixelFormat.Format32bppArgb);
+                                using (Graphics ig = Graphics.FromImage(iconBmp))
+                                {
+                                    ig.Clear(Color.Transparent);
+                                    ig.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                                    ig.DrawIcon(assoc, new Rectangle(0, 0, 24, 24));
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        if (iconBmp != null) { iconBmp.Dispose(); iconBmp = null; }
+                    }
+                }
+
+                droppedFiles.Add(new DroppedFileItem
+                {
+                    FilePath = rawPath,
+                    DisplayName = name,
+                    SizeText = sizeText,
+                    IsDirectory = isDir,
+                    CachedIcon = iconBmp
+                });
+                added++;
+            }
+
+            ClampShelfScroll();
+            return added;
+        }
+
+        private void RemoveShelfFileAt(int idx)
+        {
+            if (idx < 0 || idx >= droppedFiles.Count) return;
+            droppedFiles[idx].Dispose();
+            droppedFiles.RemoveAt(idx);
+            ClampShelfScroll();
+            SetSpeech(droppedFiles.Count > 0
+                ? "Sisa " + droppedFiles.Count + " file di kantong sementara~ ♪"
+                : "Kantong file sementara sudah bersih~ ♥");
+        }
+
+        private void ClearShelfFiles()
+        {
+            for (int i = 0; i < droppedFiles.Count; i++)
+                droppedFiles[i].Dispose();
+            droppedFiles.Clear();
+            shelfScrollRow = 0;
+            TriggerPetBounce(0.20f);
+            SetSpeech("Kantong file sementara sudah dikosongkan~ ♪");
+        }
+
+        private void ClampShelfScroll()
+        {
+            int totalRows = (droppedFiles.Count + 1) / 2;
+            int maxRow = Math.Max(0, totalRows - 2);
+            if (shelfScrollRow > maxRow) shelfScrollRow = maxRow;
+            if (shelfScrollRow < 0) shelfScrollRow = 0;
+        }
+
+        private void OpenAddFilesDialog()
+        {
+            isShowingFileDialog = true;
+            try
+            {
+                using (OpenFileDialog dlg = new OpenFileDialog())
+                {
+                    dlg.Title = "Pilih File untuk Disimpan Sementara di MochiNotch";
+                    dlg.Multiselect = true;
+                    if (dlg.ShowDialog(this) == DialogResult.OK && dlg.FileNames != null && dlg.FileNames.Length > 0)
+                    {
+                        AddDroppedFiles(dlg.FileNames);
+                        happyTimer = 1.4f;
+                        TriggerPetBounce(0.32f);
+                        SpawnHearts(6);
+                        SetSpeech("Asyik! " + droppedFiles.Count + " file siap ditarik kapan aja~ ♥");
+                    }
+                }
+            }
+            finally
+            {
+                isShowingFileDialog = false;
+                isExpanded = true;
+                Activate();
+            }
+        }
+
+        private void CopyShelfFilesToClipboard()
+        {
+            if (droppedFiles.Count == 0) return;
+            StringCollection col = new StringCollection();
+            for (int i = 0; i < droppedFiles.Count; i++)
+            {
+                string p = droppedFiles[i].FilePath;
+                if (File.Exists(p) || Directory.Exists(p))
+                    col.Add(p);
+            }
+            if (col.Count > 0)
+            {
+                try
+                {
+                    Clipboard.SetFileDropList(col);
+                    TriggerPetBounce(0.24f);
+                    SpawnSparkles(5);
+                    SetSpeech(col.Count + " file disalin! Tinggal Ctrl+V di folder/chat~ ♥");
+                }
+                catch
+                {
+                    SetSpeech("Gagal menyalin ke clipboard, coba tarik langsung yaa~");
+                }
+            }
+        }
+
+        private void StartShelfDragOut(string zoneId)
+        {
+            List<string> validPaths = new List<string>();
+            if (zoneId == "shelf_drag_all")
+            {
+                for (int i = 0; i < droppedFiles.Count; i++)
+                {
+                    string p = droppedFiles[i].FilePath;
+                    if (File.Exists(p) || Directory.Exists(p))
+                        validPaths.Add(p);
+                }
+            }
+            else if (zoneId.StartsWith("shelf_item_"))
+            {
+                int idx;
+                if (int.TryParse(zoneId.Substring("shelf_item_".Length), out idx) &&
+                    idx >= 0 && idx < droppedFiles.Count)
+                {
+                    string p = droppedFiles[idx].FilePath;
+                    if (File.Exists(p) || Directory.Exists(p))
+                        validPaths.Add(p);
+                }
+            }
+
+            if (validPaths.Count == 0)
+            {
+                SetSpeech("File aslinya sudah dipindah atau tidak ditemukan~");
+                return;
+            }
+
+            isPerformingFileDragOut = true;
+            try
+            {
+                if (!isPinned) isExpanded = false;
+                DataObject dataObj = new DataObject(DataFormats.FileDrop, validPaths.ToArray());
+                DoDragDrop(dataObj, DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link);
+            }
+            catch
+            {
+                // Ignore cancelled OLE drag
+            }
+            finally
+            {
+                isPerformingFileDragOut = false;
+            }
+        }
+
+        private void RevealInExplorer(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            try
+            {
+                if (File.Exists(path) || Directory.Exists(path))
+                {
+                    Process.Start(new ProcessStartInfo("explorer.exe", "/select,\"" + path + "\"")
+                    {
+                        UseShellExecute = true
+                    });
+                    SetSpeech("Membuka lokasi file di Explorer~ ♪");
+                }
+            }
+            catch
+            {
             }
         }
 
@@ -1018,17 +1425,17 @@ namespace MochiNotch
             }
             else if (isExpanded)
             {
-                targetW = Px(434);
-                targetH = Px(224);
+                targetW = Px(456);
+                targetH = Px(232);
             }
             else if (isHovering)
             {
-                targetW = Px(312);
+                targetW = Px(316);
                 targetH = Px(48);
             }
             else
             {
-                targetW = pomoRunning ? Px(264) : Px(236);
+                targetW = (pomoRunning || droppedFiles.Count > 0) ? Px(264) : Px(236);
                 targetH = Px(38);
             }
 
@@ -1111,7 +1518,7 @@ namespace MochiNotch
                     {
                         pomoRunning = false;
                         isExpanded = true;
-                        activeTab = 1;
+                        activeTab = 2;
                         happyTimer = 3.0f;
                         TriggerPetBounce(0.5f);
                         SpawnHearts(14);
@@ -1364,6 +1771,25 @@ namespace MochiNotch
                         }
                     }
                 }
+                else if (droppedFiles.Count > 0)
+                {
+                    // Temporary dropped files badge on compact notch!
+                    string fStr = droppedFiles.Count + " File";
+                    using (Font ff = new Font("Segoe UI", 8.3f, FontStyle.Bold, GraphicsUnit.Point))
+                    {
+                        SizeF fs = g.MeasureString(fStr, ff);
+                        float pillW = fs.Width + Px(26);
+                        RectangleF pill = new RectangleF(right - pillW - Px(16), midY - Px(10.5f), pillW, Px(21));
+                        using (GraphicsPath pp = BuildRoundRect(pill, Px(10)))
+                        using (SolidBrush pb = new SolidBrush(WithAlpha(th.AccentSoft, alphaFactor)))
+                        using (SolidBrush fb = new SolidBrush(WithAlpha(th.Accent, alphaFactor)))
+                        {
+                            g.FillPath(pb, pp);
+                            DrawFolderVector(g, pill.X + Px(11.5f), pill.Y + pill.Height * 0.52f, Px(5.2f), th.Accent, alphaFactor);
+                            g.DrawString(fStr, ff, fb, pill.X + Px(20), pill.Y + (pill.Height - fs.Height) * 0.5f);
+                        }
+                    }
+                }
                 else
                 {
                     // Cute animated mini equalizer bars + pastel heart on right
@@ -1462,13 +1888,14 @@ namespace MochiNotch
                     DrawDangoVector(g, sx, sy, Px(7.5f), alpha);
             }
 
-            // --- TAB BAR ---
+            // --- TAB BAR (4 Cute Tabs: Musik, Drop File, Fokus, Sistem) ---
             float tabY = Px(84);
             float tabH = Px(26);
-            string[] tabTitles = { "♪ Musik & Mood", "♥ Fokus Timer", "• Status PC" };
-            float tabGap = Px(6);
-            float tabW = (innerW - tabGap * 2f) / 3f;
-            for (int i = 0; i < 3; i++)
+            string fileTabTitle = droppedFiles.Count > 0 ? ("• File (" + droppedFiles.Count + ")") : "• Drop File";
+            string[] tabTitles = { "♪ Musik", fileTabTitle, "♥ Fokus", "• Sistem" };
+            float tabGap = Px(5);
+            float tabW = (innerW - tabGap * 3f) / 4f;
+            for (int i = 0; i < 4; i++)
             {
                 RectangleF tr = new RectangleF(left + i * (tabW + tabGap), tabY, tabW, tabH);
                 string tid = "tab_" + i;
@@ -1480,7 +1907,7 @@ namespace MochiNotch
                 using (SolidBrush tb = new SolidBrush(WithAlpha(
                     isSel ? th.Accent : (isHov ? th.CardHover : th.CardBg),
                     isSel ? alpha * 0.92f : alpha)))
-                using (Font tf = new Font("Segoe UI", 8.2f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font tf = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
                 using (SolidBrush txtB = new SolidBrush(WithAlpha(
                     isSel ? Color.FromArgb(24, 16, 28) : th.TextPrimary, alpha)))
                 {
@@ -1491,13 +1918,216 @@ namespace MochiNotch
             }
 
             // --- ACTIVE TAB CONTENT AREA ---
-            RectangleF contentRect = new RectangleF(left, Px(118), innerW, Px(92));
+            RectangleF contentRect = new RectangleF(left, Px(117), innerW, Px(99));
             if (activeTab == 0)
                 DrawMusicAndSnacksTab(g, th, contentRect, alpha);
             else if (activeTab == 1)
+                DrawFileShelfTab(g, th, contentRect, alpha);
+            else if (activeTab == 2)
                 DrawPomodoroTab(g, th, contentRect, alpha);
             else
                 DrawSystemStatsTab(g, th, contentRect, alpha);
+        }
+
+        private void DrawFileShelfTab(Graphics g, NotchTheme th, RectangleF area, float alpha)
+        {
+            if (droppedFiles.Count == 0)
+            {
+                // Cute Dashed Drop Zone Card
+                using (GraphicsPath bg = BuildRoundRect(area, Px(14)))
+                using (SolidBrush bb = new SolidBrush(WithAlpha(isDragOverShelf ? th.CardHover : th.CardBg, alpha)))
+                using (Pen dashPen = new Pen(WithAlpha(th.Accent, alpha * (isDragOverShelf ? 0.95f : 0.45f)), Px(isDragOverShelf ? 1.8f : 1.3f)))
+                {
+                    dashPen.DashStyle = DashStyle.Dash;
+                    g.FillPath(bb, bg);
+                    g.DrawPath(dashPen, bg);
+                }
+
+                float iconCX = area.X + Px(36);
+                float iconCY = area.Y + area.Height * 0.5f;
+                DrawFolderVector(g, iconCX, iconCY, Px(15f), th.Accent, alpha);
+
+                using (Font titleF = new Font("Segoe UI", 9.0f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font subF = new Font("Segoe UI", 7.6f, FontStyle.Regular, GraphicsUnit.Point))
+                using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+                using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
+                {
+                    string title = isDragOverShelf
+                        ? "Lepaskan File di Sini! (^ω^) ♥"
+                        : "Tarik & Lepas File Sementara ke Sini ♥";
+                    string sub = "Titip file dari Explorer, lalu tarik keluar ke Browser / Chat";
+                    g.DrawString(title, titleF, tb, area.X + Px(64), area.Y + Px(25));
+                    g.DrawString(sub, subF, sb, area.X + Px(64), area.Y + Px(49));
+                }
+
+                RectangleF addBtn = new RectangleF(area.Right - Px(86), area.Y + (area.Height - Px(28)) * 0.5f, Px(74), Px(28));
+                hitZones.Add(new HitZone("shelf_add", addBtn));
+                DrawActionButton(g, th, addBtn, "+ Pilih File", hoveredZoneId == "shelf_add", false, alpha, 7.8f);
+                return;
+            }
+
+            // Populated Shelf Header Toolbar
+            float barH = Px(22);
+            DrawFolderVector(g, area.X + Px(9), area.Y + barH * 0.5f, Px(5.5f), th.Accent, alpha);
+            int totalPages = Math.Max(1, (droppedFiles.Count + 3) / 4);
+            int curPage = Math.Min(totalPages, (shelfScrollRow / 2) + 1);
+            string countInfo = droppedFiles.Count + " File Tersimpan";
+            if (droppedFiles.Count > 4)
+                countInfo += string.Format(" (Baris {0}/{1})", shelfScrollRow + 1, Math.Max(1, (droppedFiles.Count + 1) / 2 - 1));
+
+            using (Font cf = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush cb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+            {
+                g.DrawString(countInfo, cf, cb, area.X + Px(19), area.Y + Px(3));
+            }
+
+            // Toolbar action buttons on top-right: [Tarik Semua] [Salin] [+] [Hapus] (plus scroll arrows if >4 files)
+            float curRight = area.Right;
+            float bGap = Px(4);
+
+            RectangleF clearR = new RectangleF(curRight - Px(46), area.Y, Px(46), barH);
+            hitZones.Add(new HitZone("shelf_clear", clearR));
+            DrawActionButton(g, th, clearR, "Hapus", hoveredZoneId == "shelf_clear", false, alpha, 7.4f);
+            curRight = clearR.X - bGap;
+
+            RectangleF addR = new RectangleF(curRight - Px(24), area.Y, Px(24), barH);
+            hitZones.Add(new HitZone("shelf_add", addR));
+            DrawActionButton(g, th, addR, "+", hoveredZoneId == "shelf_add", false, alpha, 8.5f);
+            curRight = addR.X - bGap;
+
+            RectangleF copyR = new RectangleF(curRight - Px(44), area.Y, Px(44), barH);
+            hitZones.Add(new HitZone("shelf_copy", copyR));
+            DrawActionButton(g, th, copyR, "Salin", hoveredZoneId == "shelf_copy", false, alpha, 7.4f);
+            curRight = copyR.X - bGap;
+
+            RectangleF dragAllR = new RectangleF(curRight - Px(78), area.Y, Px(78), barH);
+            hitZones.Add(new HitZone("shelf_drag_all", dragAllR));
+            DrawActionButton(g, th, dragAllR, "Tarik Semua", hoveredZoneId == "shelf_drag_all", true, alpha, 7.5f);
+            curRight = dragAllR.X - bGap;
+
+            if (droppedFiles.Count > 4)
+            {
+                RectangleF nextR = new RectangleF(curRight - Px(20), area.Y, Px(20), barH);
+                hitZones.Add(new HitZone("shelf_next_page", nextR));
+                DrawActionButton(g, th, nextR, "▼", hoveredZoneId == "shelf_next_page", false, alpha, 6.8f);
+                curRight = nextR.X - Px(3);
+
+                RectangleF prevR = new RectangleF(curRight - Px(20), area.Y, Px(20), barH);
+                hitZones.Add(new HitZone("shelf_prev_page", prevR));
+                DrawActionButton(g, th, prevR, "▲", hoveredZoneId == "shelf_prev_page", false, alpha, 6.8f);
+            }
+
+            // 2x2 Grid of Dropped File Cards
+            float gridTop = area.Y + Px(27);
+            float colGap = Px(6);
+            float rowGap = Px(5);
+            float cardW = (area.Width - colGap) * 0.5f;
+            float cardH = (area.Bottom - gridTop - rowGap) * 0.5f;
+
+            int startIdx = shelfScrollRow * 2;
+            for (int slot = 0; slot < 4; slot++)
+            {
+                int idx = startIdx + slot;
+                if (idx >= droppedFiles.Count) break;
+
+                DroppedFileItem item = droppedFiles[idx];
+                int col = slot % 2;
+                int row = slot / 2;
+                RectangleF cardR = new RectangleF(
+                    area.X + col * (cardW + colGap),
+                    gridTop + row * (cardH + rowGap),
+                    cardW,
+                    cardH);
+
+                string itemId = "shelf_item_" + idx;
+                string rmId = "shelf_rm_" + idx;
+                RectangleF rmR = new RectangleF(cardR.Right - Px(22), cardR.Y + (cardR.Height - Px(18)) * 0.5f, Px(18), Px(18));
+
+                // Register card first, then remove button so remove button has hit priority!
+                hitZones.Add(new HitZone(itemId, cardR));
+                hitZones.Add(new HitZone(rmId, rmR));
+
+                bool cardHov = (hoveredZoneId == itemId);
+                bool rmHov = (hoveredZoneId == rmId);
+
+                using (GraphicsPath cp = BuildRoundRect(cardR, Px(10)))
+                using (SolidBrush cb = new SolidBrush(WithAlpha(cardHov ? th.CardHover : th.CardBg, alpha)))
+                using (Pen cpen = new Pen(WithAlpha(th.Accent, alpha * (cardHov ? 0.65f : 0.20f)), Px(1f)))
+                {
+                    g.FillPath(cb, cp);
+                    g.DrawPath(cpen, cp);
+                }
+
+                // Draw File or Folder Icon
+                float icoSize = Px(18);
+                float icoX = cardR.X + Px(8);
+                float icoY = cardR.Y + (cardR.Height - icoSize) * 0.5f;
+                if (item.CachedIcon != null && !item.IsDirectory)
+                {
+                    g.DrawImage(item.CachedIcon, new RectangleF(icoX, icoY, icoSize, icoSize));
+                }
+                else
+                {
+                    DrawFolderVector(g, icoX + icoSize * 0.5f, cardR.Y + cardR.Height * 0.5f, Px(7.2f), th.Accent, alpha);
+                }
+
+                // File Name & File Size
+                float txtX = icoX + icoSize + Px(6);
+                float txtW = Math.Max(Px(30), rmR.X - txtX - Px(4));
+                using (Font nf = new Font("Segoe UI", 7.6f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font sf = new Font("Segoe UI", 6.7f, FontStyle.Regular, GraphicsUnit.Point))
+                using (SolidBrush nb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+                using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
+                {
+                    StringFormat elFmt = new StringFormat
+                    {
+                        Alignment = StringAlignment.Near,
+                        LineAlignment = StringAlignment.Near,
+                        Trimming = StringTrimming.EllipsisCharacter,
+                        FormatFlags = StringFormatFlags.NoWrap
+                    };
+                    g.DrawString(item.DisplayName, nf, nb, new RectangleF(txtX, cardR.Y + Px(3.5f), txtW, Px(15)), elFmt);
+                    g.DrawString(item.SizeText + " • Tarik keluar", sf, sb, new RectangleF(txtX, cardR.Y + Px(17.5f), txtW, Px(13)), elFmt);
+                }
+
+                // Mini '×' remove button on card right
+                using (GraphicsPath rp = BuildRoundRect(rmR, Px(6)))
+                using (SolidBrush rb = new SolidBrush(WithAlpha(rmHov ? th.Accent : Color.FromArgb(35, 255, 255, 255), alpha)))
+                using (Pen xPen = new Pen(WithAlpha(rmHov ? Color.FromArgb(24, 16, 28) : th.TextSecondary, alpha), Px(1.5f)))
+                {
+                    xPen.StartCap = LineCap.Round;
+                    xPen.EndCap = LineCap.Round;
+                    g.FillPath(rb, rp);
+                    float rcx = rmR.X + rmR.Width * 0.5f;
+                    float rcy = rmR.Y + rmR.Height * 0.5f;
+                    float d = Px(2.4f);
+                    g.DrawLine(xPen, rcx - d, rcy - d, rcx + d, rcy + d);
+                    g.DrawLine(xPen, rcx + d, rcy - d, rcx - d, rcy + d);
+                }
+            }
+        }
+
+        private void DrawFolderVector(Graphics g, float cx, float cy, float r, Color accent, float alpha)
+        {
+            using (SolidBrush backB = new SolidBrush(WithAlpha(Color.FromArgb(
+                Math.Max(0, accent.R - 35),
+                Math.Max(0, accent.G - 35),
+                Math.Max(0, accent.B - 20)), alpha)))
+            using (SolidBrush frontB = new SolidBrush(WithAlpha(accent, alpha)))
+            {
+                // Folder back tab
+                RectangleF tabR = new RectangleF(cx - r * 0.95f, cy - r * 0.78f, r * 0.85f, r * 0.45f);
+                using (GraphicsPath tp = BuildRoundRect(tabR, r * 0.18f))
+                {
+                    g.FillPath(backB, tp);
+                }
+                // Folder main body
+                RectangleF bodyR = new RectangleF(cx - r * 0.95f, cy - r * 0.48f, r * 1.90f, r * 1.25f);
+                using (GraphicsPath bp = BuildRoundRect(bodyR, r * 0.24f))
+                {
+                    g.FillPath(frontB, bp);
+                }
+            }
         }
 
         private void DrawMusicAndSnacksTab(Graphics g, NotchTheme th, RectangleF area, float alpha)
@@ -2513,6 +3143,9 @@ namespace MochiNotch
                 }
                 if (contextMenu != null) contextMenu.Dispose();
                 if (surfaceBmp != null) surfaceBmp.Dispose();
+                for (int i = 0; i < droppedFiles.Count; i++)
+                    droppedFiles[i].Dispose();
+                droppedFiles.Clear();
             }
             base.Dispose(disposing);
         }

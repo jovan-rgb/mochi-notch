@@ -1,5 +1,6 @@
 *.pdb
 *.user
 MochiNotch.exe
+MochiNotchSetup.exe
 Thumbs.db
 .DS_Store
