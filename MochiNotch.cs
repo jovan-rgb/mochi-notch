@@ -21,7 +21,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Now Playing, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.5.1.0")]
+[assembly: AssemblyVersion("1.5.2.0")]
 
 namespace MochiNotch
 {
@@ -223,6 +223,70 @@ namespace MochiNotch
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool CloseHandle(IntPtr hObject);
+
+        // ---- Windows Core Audio Peak Meter (real-time system playback detection, zero external DLLs) ----
+        [ComImport]
+        [Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+        public class MMDeviceEnumeratorComObject
+        {
+        }
+
+        [ComImport]
+        [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        public interface IMMDeviceEnumerator
+        {
+            [PreserveSig]
+            int EnumAudioEndpoints(int dataFlow, int dwStateMask, out IntPtr ppDevices);
+
+            [PreserveSig]
+            int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppEndpoint);
+
+            [PreserveSig]
+            int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string pwstrId, out IMMDevice ppDevice);
+
+            [PreserveSig]
+            int RegisterEndpointNotificationCallback(IntPtr pClient);
+
+            [PreserveSig]
+            int UnregisterEndpointNotificationCallback(IntPtr pClient);
+        }
+
+        [ComImport]
+        [Guid("D666063F-1587-4E43-81F1-B948E807363F")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        public interface IMMDevice
+        {
+            [PreserveSig]
+            int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+
+            [PreserveSig]
+            int OpenPropertyStore(int stgmAccess, out IntPtr ppProperties);
+
+            [PreserveSig]
+            int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
+
+            [PreserveSig]
+            int GetState(out int pdwState);
+        }
+
+        [ComImport]
+        [Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        public interface IAudioMeterInformation
+        {
+            [PreserveSig]
+            int GetPeakValue(out float pfPeak);
+
+            [PreserveSig]
+            int GetMeteringChannelCount(out int pnChannelCount);
+
+            [PreserveSig]
+            int GetChannelsPeakValues(int u32ChannelCount, [Out, MarshalAs(UnmanagedType.LPArray)] float[] afPeakValues);
+
+            [PreserveSig]
+            int QueryHardwareSupport(out int pdwHardwareSupportMask);
+        }
 
         // ---- Reliable global media keys (Spotify, YouTube/Chrome/Edge, VLC, etc.) ----
         public const uint INPUT_KEYBOARD = 1;
@@ -482,7 +546,7 @@ namespace MochiNotch
         private const string SettingsRegKey = @"Software\MochiNotch";
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.5.1";
+        public const string AppVersionString = "1.5.2";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -499,10 +563,13 @@ namespace MochiNotch
         private readonly bool launchedAfterOta;
         private Thread otaCheckerThread;
 
-        // Live Now-Playing Media Detection (SMTC WinRT + Win32 Window Title Fallback)
+        // Live Now-Playing Media Detection (SMTC WinRT + Windows Core Audio Peak Meter + Win32 Window Title Fallback)
         private volatile string nowPlayingTitle = "";
         private volatile string nowPlayingArtist = "";
         private volatile bool nowPlayingActive = false;
+        private volatile bool audioMeterAvailable = false;
+        private volatile bool systemAudioPeakActive = false;
+        private volatile float liveAudioPeak = 0f;
         private string lastAnnouncedTrack = "";
         private Thread mediaScannerThread;
         private object smtcSessionManager = null;
@@ -527,8 +594,9 @@ namespace MochiNotch
         private readonly Random rng = new Random();
         private readonly List<FloatingParticle> particles = new List<FloatingParticle>();
 
-        // Music Visualizer toggle
-        private bool musicDancing = true;
+        // Music Visualizer state (strictly follows actual audio playback; calm mode optionally mutes animation)
+        private bool visualizerCalmMode = false;
+        private float smoothAudioLevel = 0f;
         private float vinylAngle = 0f;
 
         // Pomodoro Timer
@@ -559,6 +627,13 @@ namespace MochiNotch
         private readonly NotifyIcon trayIcon;
         private ContextMenuStrip contextMenu;
         private Icon appIcon;
+
+        private bool IsAudioCurrentlyPlaying()
+        {
+            if (audioMeterAvailable)
+                return systemAudioPeakActive;
+            return nowPlayingActive;
+        }
 
         private string GetRandomCuteQuote()
         {
@@ -1876,11 +1951,15 @@ namespace MochiNotch
                     SetSpeech(L("Putar lagu sebelumnya~ ♪", "Previous track~ ♪", "前の曲へ戻るよ~ ♪", "이전 곡 재생~ ♪"));
                     break;
                 case "media_play":
-                    if (!TryControlSmtcSession("TryTogglePlayPauseAsync"))
-                        NativeMethods.TapKey(NativeMethods.VK_MEDIA_PLAY_PAUSE, Handle);
-                    musicDancing = true;
-                    TriggerPetBounce(0.25f);
-                    SetSpeech(L("Asyik! Musik jalan terus~ ♫", "Yay! Let the music play~ ♫", "わーい！音楽スタート~ ♫", "신난다! 음악 재생/일시정지~ ♫"));
+                    {
+                        bool wasPlaying = IsAudioCurrentlyPlaying();
+                        if (!TryControlSmtcSession("TryTogglePlayPauseAsync"))
+                            NativeMethods.TapKey(NativeMethods.VK_MEDIA_PLAY_PAUSE, Handle);
+                        TriggerPetBounce(0.25f);
+                        SetSpeech(wasPlaying
+                            ? L("Media dijeda dulu yaa~ ♪", "Media paused~ ♪", "メディアを一時停止したよ~ ♪", "미디어를 일시정지했어요~ ♪")
+                            : L("Asyik! Putar media~ ♫", "Yay! Playing media~ ♫", "わーい！メディア再生~ ♫", "신난다! 미디어 재생~ ♫"));
+                    }
                     break;
                 case "media_next":
                     if (!TryControlSmtcSession("TrySkipNextAsync"))
@@ -1898,10 +1977,21 @@ namespace MochiNotch
                     SetSpeech(L("Volume dibesarkan~ ♫ (+)", "Volume up~ ♫ (+)", "音量を上げたよ~ ♫ (+)", "볼륨을 높였어요~ ♫ (+)"));
                     break;
                 case "vinyl":
-                    musicDancing = !musicDancing;
-                    SetSpeech(musicDancing
-                        ? L("Equalizer ikut joget lagi~ ♫", "Equalizer dancing again~ ♫", "イコライザーがまた踊りだしたよ~ ♫", "이퀄라이저 댄스 시작~ ♫")
-                        : L("Mode tenang diaktifkan~ ♪", "Calm mode activated~ ♪", "静かモードにしたよ~ ♪", "차분한 모드 켜짐~ ♪"));
+                    if (!IsAudioCurrentlyPlaying())
+                    {
+                        SetSpeech(L(
+                            "Belum ada suara yang diputar, jadi waveform istirahat dulu~ ♪",
+                            "No audio is playing right now, so waveform is resting~ ♪",
+                            "再生中の音がないから波形はお休み中だよ~ ♪",
+                            "재생 중인 소리가 없어서 파형이 쉬고 있어요~ ♪"));
+                    }
+                    else
+                    {
+                        visualizerCalmMode = !visualizerCalmMode;
+                        SetSpeech(!visualizerCalmMode
+                            ? L("Waveform ikut goyang sesuai suara lagi~ ♫", "Waveform reacting to audio again~ ♫", "波形がまた音に合わせて動くよ~ ♫", "파형이 다시 소리에 맞춰 움직여요~ ♫")
+                            : L("Mode tenang diaktifkan~ ♪", "Calm mode activated~ ♪", "静かモードにしたよ~ ♪", "차분한 모드 켜짐~ ♪"));
+                    }
                     break;
                 case "snack_berry":
                     FeedMascot(0);
@@ -2371,13 +2461,12 @@ namespace MochiNotch
             if (externalDragWakeHoldTimer > 0f)
                 externalDragWakeHoldTimer = Math.Max(0f, externalDragWakeHoldTimer - dt);
 
-            // Announce newly detected playing song/video title!
+            // Announce newly detected playing song/video title ONLY when audio is actually playing!
             string curTrackTitle = nowPlayingTitle;
-            if (!string.IsNullOrEmpty(curTrackTitle) && curTrackTitle != lastAnnouncedTrack)
+            bool audioPlayingNow = IsAudioCurrentlyPlaying();
+            if (!string.IsNullOrEmpty(curTrackTitle) && audioPlayingNow && curTrackTitle != lastAnnouncedTrack)
             {
                 lastAnnouncedTrack = curTrackTitle;
-                if (nowPlayingActive)
-                    musicDancing = true;
                 TriggerPetBounce(0.18f);
                 string curArtist = nowPlayingArtist;
                 string trackDisplay = string.IsNullOrEmpty(curArtist) ? curTrackTitle : (curArtist + " - " + curTrackTitle);
@@ -2536,8 +2625,27 @@ namespace MochiNotch
             if (snackAnimTimer > 0f)
                 snackAnimTimer = Math.Max(0f, snackAnimTimer - dt);
 
-            if (musicDancing)
-                vinylAngle = (vinylAngle + dt * 95f) % 360f;
+            // Smooth real-time audio level for waveform & spinning vinyl (strictly 0 when nothing is playing!)
+            bool animateWaveform = IsAudioCurrentlyPlaying() && !visualizerCalmMode;
+            float targetAudioLevel = 0f;
+            if (animateWaveform)
+            {
+                if (audioMeterAvailable)
+                {
+                    float boosted = (float)Math.Sqrt(Math.Max(0f, Math.Min(1f, liveAudioPeak))) * 1.45f;
+                    targetAudioLevel = Math.Max(0.28f, Math.Min(1.0f, boosted));
+                }
+                else
+                {
+                    targetAudioLevel = 0.72f;
+                }
+            }
+            float levelLerp = (targetAudioLevel > smoothAudioLevel) ? 0.36f : 0.18f;
+            smoothAudioLevel += (targetAudioLevel - smoothAudioLevel) * levelLerp;
+            if (smoothAudioLevel < 0.005f) smoothAudioLevel = 0f;
+
+            if (smoothAudioLevel > 0.02f)
+                vinylAngle = (vinylAngle + dt * 95f * Math.Min(1f, smoothAudioLevel * 1.35f)) % 360f;
 
             // Update particles
             for (int i = particles.Count - 1; i >= 0; i--)
@@ -2804,9 +2912,9 @@ namespace MochiNotch
 
                 if (isHovering && !isExpanded && w > Px(275))
                 {
-                    // Hover Peek badge: show Now-Playing song pill if playing, otherwise localized "Click me ♥"
+                    // Hover Peek badge: show Now-Playing song pill ONLY if actively playing, otherwise localized "Click me ♥"
                     string npTitle = nowPlayingTitle;
-                    string hint = !string.IsNullOrEmpty(npTitle)
+                    string hint = (!string.IsNullOrEmpty(npTitle) && IsAudioCurrentlyPlaying())
                         ? ("♪ " + npTitle)
                         : L("Klik aku ♥", "Click me ♥", "クリック ♥", "클릭해줘 ♥");
                     using (Font hf = new Font("Segoe UI", 8.2f, FontStyle.Bold, GraphicsUnit.Point))
@@ -3413,11 +3521,22 @@ namespace MochiNotch
                 }
                 g.Clip = prevClip;
 
-                string artistDisp = "♪ " + (string.IsNullOrEmpty(curArtist)
-                    ? L("Sedang Diputar", "Now Playing", "再生中", "재생 중")
-                    : curArtist);
+                bool trackActivelyPlaying = IsAudioCurrentlyPlaying();
+                string artistDisp;
+                if (trackActivelyPlaying)
+                {
+                    artistDisp = "♪ " + (string.IsNullOrEmpty(curArtist)
+                        ? L("Sedang Diputar", "Now Playing", "再生中", "재생 중")
+                        : curArtist);
+                }
+                else
+                {
+                    artistDisp = "• " + (string.IsNullOrEmpty(curArtist)
+                        ? L("Dijeda", "Paused", "一時停止", "일시정지")
+                        : (curArtist + L(" (Dijeda)", " (Paused)", " (一時停止)", " (일시정지)")));
+                }
                 using (Font af = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point))
-                using (SolidBrush ab = new SolidBrush(WithAlpha(th.Accent, alpha)))
+                using (SolidBrush ab = new SolidBrush(WithAlpha(trackActivelyPlaying ? th.Accent : th.TextSecondary, alpha)))
                 {
                     StringFormat aFmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
                     RectangleF aRect = new RectangleF(npLeft, musicCard.Y + Px(27), npWidth - Px(38), Px(15));
@@ -3755,13 +3874,22 @@ namespace MochiNotch
                 }
                 else if (id == "media_play")
                 {
-                    PointF[] tri =
+                    if (IsAudioCurrentlyPlaying())
                     {
-                        new PointF(cx - Px(3.4f), cy - Px(5.0f)),
-                        new PointF(cx - Px(3.4f), cy + Px(5.0f)),
-                        new PointF(cx + Px(5.2f), cy)
-                    };
-                    g.FillPolygon(fb, tri);
+                        // Crisp two-bar Pause icon when audio is actively playing
+                        g.FillRectangle(fb, cx - Px(4.1f), cy - Px(4.7f), Px(2.6f), Px(9.4f));
+                        g.FillRectangle(fb, cx + Px(1.5f), cy - Px(4.7f), Px(2.6f), Px(9.4f));
+                    }
+                    else
+                    {
+                        PointF[] tri =
+                        {
+                            new PointF(cx - Px(3.4f), cy - Px(5.0f)),
+                            new PointF(cx - Px(3.4f), cy + Px(5.0f)),
+                            new PointF(cx + Px(5.2f), cy)
+                        };
+                        g.FillPolygon(fb, tri);
+                    }
                 }
                 else if (id == "media_next")
                 {
@@ -3918,14 +4046,29 @@ namespace MochiNotch
             int bars = 5;
             float barW = Px(3.2f);
             float gap = (w - bars * barW) / Math.Max(1, bars - 1);
-            using (SolidBrush b = new SolidBrush(WithAlpha(color, alpha)))
+            bool active = (smoothAudioLevel >= 0.02f);
+            float effectiveAlpha = active
+                ? alpha * Math.Min(1f, 0.42f + smoothAudioLevel * 0.85f)
+                : alpha * 0.26f;
+
+            using (SolidBrush b = new SolidBrush(WithAlpha(color, effectiveAlpha)))
             {
+                float idleBarH = Px(2.4f);
                 for (int i = 0; i < bars; i++)
                 {
-                    float wave = musicDancing
-                        ? 0.30f + 0.70f * Math.Abs((float)Math.Sin(animTime * (4.2f + i * 0.85f) + i * 1.1f))
-                        : 0.22f;
-                    float bh = Math.Max(Px(3), maxH * wave);
+                    float bh;
+                    if (!active)
+                    {
+                        // Completely still, flat resting dots when nothing is playing!
+                        bh = idleBarH;
+                    }
+                    else
+                    {
+                        float osc = 0.24f + 0.76f * Math.Abs((float)Math.Sin(animTime * (4.8f + i * 0.92f) + i * 1.15f));
+                        float centerBoost = (i == 2) ? 1.12f : ((i == 1 || i == 3) ? 1.0f : 0.82f);
+                        float wave = Math.Min(1.0f, osc * centerBoost * smoothAudioLevel);
+                        bh = Math.Max(idleBarH, maxH * wave);
+                    }
                     RectangleF br = new RectangleF(x + i * (barW + gap), midY - bh * 0.5f, barW, bh);
                     using (GraphicsPath bp = BuildRoundRect(br, barW * 0.5f))
                     {
@@ -4748,44 +4891,179 @@ namespace MochiNotch
             return false;
         }
 
+        private static NativeMethods.IAudioMeterInformation TryCreateDefaultAudioMeter(ref NativeMethods.IMMDeviceEnumerator enumerator)
+        {
+            try
+            {
+                if (enumerator == null)
+                {
+                    enumerator = (NativeMethods.IMMDeviceEnumerator)(new NativeMethods.MMDeviceEnumeratorComObject());
+                }
+
+                NativeMethods.IMMDevice device = null;
+                // eRender = 0, eMultimedia = 1 (fallback eConsole = 0)
+                int hr = enumerator.GetDefaultAudioEndpoint(0, 1, out device);
+                if (hr != 0 || device == null)
+                {
+                    hr = enumerator.GetDefaultAudioEndpoint(0, 0, out device);
+                }
+                if (hr != 0 || device == null)
+                    return null;
+
+                try
+                {
+                    Guid iidMeter = typeof(NativeMethods.IAudioMeterInformation).GUID;
+                    object meterObj;
+                    int actHr = device.Activate(ref iidMeter, 23, IntPtr.Zero, out meterObj);
+                    if (actHr == 0 && meterObj != null)
+                    {
+                        return meterObj as NativeMethods.IAudioMeterInformation;
+                    }
+                }
+                finally
+                {
+                    try { Marshal.ReleaseComObject(device); } catch { }
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
         private void MediaScannerLoop()
         {
             EnsureSmtcInitialized();
 
-            while (!scannerStopping)
-            {
-                try
-                {
-                    string foundTitle = "";
-                    string foundArtist = "";
-                    bool isPlaying = false;
+            NativeMethods.IMMDeviceEnumerator audioEnumerator = null;
+            NativeMethods.IAudioMeterInformation audioMeter = null;
+            int endpointRefreshCounter = 0;
+            int audioPeakHoldSlices = 0;
 
-                    // Layer 1: Native Windows 10/11 System Media Transport Controls (SMTC)
-                    if (QuerySmtcNowPlaying(out foundTitle, out foundArtist, out isPlaying))
+            try
+            {
+                while (!scannerStopping)
+                {
+                    // Refresh default Windows playback audio endpoint every ~3.2s (auto-tracks speaker/headphone switches!)
+                    if (audioMeter == null || endpointRefreshCounter <= 0)
                     {
-                        nowPlayingTitle = foundTitle;
-                        nowPlayingArtist = foundArtist;
-                        nowPlayingActive = isPlaying;
-                    }
-                    else if (QueryWindowTitleNowPlaying(out foundTitle, out foundArtist))
-                    {
-                        // Layer 2: Win32 Window Title Fallback (Spotify, YouTube, SoundCloud, VLC, foobar2000, AIMP, MPC-HC, PotPlayer, mpv)
-                        nowPlayingTitle = foundTitle;
-                        nowPlayingArtist = foundArtist;
-                        nowPlayingActive = true;
+                        endpointRefreshCounter = 3;
+                        NativeMethods.IAudioMeterInformation freshMeter = TryCreateDefaultAudioMeter(ref audioEnumerator);
+                        if (freshMeter != null)
+                        {
+                            if (audioMeter != null && ! object.ReferenceEquals(audioMeter, freshMeter))
+                            {
+                                try { Marshal.ReleaseComObject(audioMeter); } catch { }
+                            }
+                            audioMeter = freshMeter;
+                            audioMeterAvailable = true;
+                        }
+                        else if (audioMeter == null)
+                        {
+                            audioMeterAvailable = false;
+                            systemAudioPeakActive = false;
+                            liveAudioPeak = 0f;
+                        }
                     }
                     else
                     {
-                        nowPlayingTitle = "";
-                        nowPlayingArtist = "";
-                        nowPlayingActive = false;
+                        endpointRefreshCounter--;
+                    }
+
+                    // Sample peak right before SMTC/Window title scan so paused tabs don't report active!
+                    if (audioMeter != null)
+                    {
+                        float p0;
+                        if (audioMeter.GetPeakValue(out p0) == 0 && p0 >= 0f)
+                        {
+                            liveAudioPeak = Math.Min(1f, p0);
+                            if (p0 > 0.003f)
+                                audioPeakHoldSlices = 7;
+                            systemAudioPeakActive = (audioPeakHoldSlices > 0);
+                        }
+                        else
+                        {
+                            try { Marshal.ReleaseComObject(audioMeter); } catch { }
+                            audioMeter = null;
+                            audioMeterAvailable = false;
+                        }
+                    }
+
+                    try
+                    {
+                        string foundTitle = "";
+                        string foundArtist = "";
+                        bool isPlaying = false;
+
+                        // Layer 1: Native Windows 10/11 System Media Transport Controls (SMTC)
+                        if (QuerySmtcNowPlaying(out foundTitle, out foundArtist, out isPlaying))
+                        {
+                            nowPlayingTitle = foundTitle;
+                            nowPlayingArtist = foundArtist;
+                            nowPlayingActive = audioMeterAvailable ? (isPlaying && systemAudioPeakActive) : isPlaying;
+                        }
+                        else if (QueryWindowTitleNowPlaying(out foundTitle, out foundArtist))
+                        {
+                            // Layer 2: Win32 Window Title Fallback (only mark active if real audio is playing!)
+                            nowPlayingTitle = foundTitle;
+                            nowPlayingArtist = foundArtist;
+                            nowPlayingActive = audioMeterAvailable ? systemAudioPeakActive : false;
+                        }
+                        else
+                        {
+                            nowPlayingTitle = "";
+                            nowPlayingArtist = "";
+                            nowPlayingActive = false;
+                        }
+                    }
+                    catch
+                    {
+                    }
+
+                    // Poll Core Audio peak meter at ~22 Hz (24 x 45ms = 1.08s) for instant, responsive waveform start/stop!
+                    for (int slice = 0; slice < 24 && !scannerStopping; slice++)
+                    {
+                        if (audioMeter != null)
+                        {
+                            float peakVal;
+                            int mHr = audioMeter.GetPeakValue(out peakVal);
+                            if (mHr == 0 && peakVal >= 0f)
+                            {
+                                float clamped = Math.Min(1f, peakVal);
+                                liveAudioPeak = clamped;
+                                if (clamped > 0.003f)
+                                {
+                                    audioPeakHoldSlices = 7; // ~0.31s hold across micro-gaps between beats
+                                }
+                                else if (audioPeakHoldSlices > 0)
+                                {
+                                    audioPeakHoldSlices--;
+                                }
+                                systemAudioPeakActive = (audioPeakHoldSlices > 0);
+                            }
+                            else
+                            {
+                                try { Marshal.ReleaseComObject(audioMeter); } catch { }
+                                audioMeter = null;
+                                audioMeterAvailable = false;
+                                systemAudioPeakActive = false;
+                                liveAudioPeak = 0f;
+                            }
+                        }
+                        Thread.Sleep(45);
                     }
                 }
-                catch
+            }
+            finally
+            {
+                if (audioMeter != null)
                 {
+                    try { Marshal.ReleaseComObject(audioMeter); } catch { }
                 }
-
-                Thread.Sleep(1100);
+                if (audioEnumerator != null)
+                {
+                    try { Marshal.ReleaseComObject(audioEnumerator); } catch { }
+                }
             }
         }
 
