@@ -1,6 +1,6 @@
 # 🐾 MochiNotch - Cute Dynamic Island / Notch untuk Windows
 
-Widget **Notch / Dynamic Island** bergaya imut (Kawaii) untuk Windows 10 & Windows 11, lengkap dengan **Installer resmi (`MochiNotchSetup.exe`)** yang terdaftar di Windows **Programs and Features**, **Deteksi Judul Lagu / Video (Now Playing)**, **Live Preview Drop File Sementara**, dan **Multi-Language (ID / EN / JA / KO)**.
+Widget **Notch / Dynamic Island** bergaya imut (Kawaii) untuk Windows 10 & Windows 11, lengkap dengan **Installer resmi (`MochiNotchSetup.exe`)** yang terdaftar di Windows **Programs and Features**, **OTA Auto-Updater dari GitHub Releases**, **Deteksi Drag & Drop File maupun Folder Otomatis**, **Deteksi Judul Lagu / Video (Now Playing)**, dan **Multi-Language (ID / EN / JA / KO)**.
 
 ## 📦 Instalasi (`MochiNotchSetup.exe`)
 - Jalankan **`MochiNotchSetup.exe`** untuk memasang atau memperbarui MochiNotch ke Windows:
@@ -13,9 +13,13 @@ Widget **Notch / Dynamic Island** bergaya imut (Kawaii) untuk Windows 10 & Windo
 - **Animasi Pegas Halus (60 FPS)** & transparansi per-piksel (`UpdateLayeredWindow`) — area di luar notch 100% tembus klik!
 - **🎵 Deteksi Judul Lagu & Video (*Live Now Playing*)**:
   - Otomatis mendeteksi **judul lagu / video & nama artis / aplikasi** yang sedang diputar di **Spotify, YouTube, YouTube Music, SoundCloud, Chrome, Edge, Brave, Firefox, VLC, Apple Music, foobar2000, PotPlayer, mpv**, dll. melalui *Windows System Media Transport Controls (SMTC)* & *Window Title Scanner*, ditampilkan dengan teks berjalan (*marquee*) yang mulus!
-- **📁 Drop File Sementara + *Live Incoming File Detection***:
-  - Saat menarik file dari Explorer/Desktop ke arah atas layar, notch otomatis bangun menyambut file tersebut dan **langsung mendeteksi serta menampilkan *preview* ikon, nama file, tipe ekstensi, dan ukuran file yang akan di-drop** bahkan sebelum mouse dilepas!
-  - Tarik kembali file keluar dari notch langsung ke Browser, WhatsApp, Discord, Email, atau folder Explorer tujuan, atau klik **Salin / Copy** untuk `Ctrl+V` di mana saja!
+- **📁 Drop File & Folder Sementara + *Auto-Expand & Live Incoming Preview***:
+  - Saat menarik **file maupun folder** dari File Explorer / Desktop menuju area notch di bagian atas layar, MochiNotch **otomatis mendeteksi gerakan drag (`SysDragImage` & zona pendekatan notch)**, langsung membuka panel **Drop File**, dan **menampilkan *live preview* ikon, nama file/folder, jumlah isi folder, maupun ukuran file** bahkan sebelum tombol mouse dilepas!
+  - Dilengkapi manifest `asInvoker` & filter pesan Windows UIPI agar Drag & Drop dari File Explorer berjalan 100% mulus di Windows 10 & Windows 11.
+  - Tarik kembali file/folder keluar dari notch langsung ke Browser, WhatsApp, Discord, Email, atau folder Explorer tujuan, atau klik **Salin / Copy** untuk `Ctrl+V` di mana saja!
+- **🔄 OTA Auto-Update (GitHub Releases)**:
+  - Otomatis mengecek rilis terbaru dari `github.com/jovan-rgb/mochi-notch/releases/latest` di latar belakang.
+  - Menampilkan badge **`[OTA]`** di header saat ada versi baru, serta panel **Versi & Cek / Pasang Update OTA** di tab **`• Sistem`** dan menu **Klik Kanan** — mengunduh, mengganti aplikasi secara *in-place*, memperbarui versi di *Programs and Features*, dan menjalankan ulang MochiNotch secara otomatis dalam 1 klik!
 - **🌍 Multi-Language (4 Bahasa + Tersimpan Otomatis)**:
   - Mendukung **Bahasa Indonesia (`ID`)**, **English (`EN`)**, **日本語 (`JA`)**, dan **한국어 (`KO`)** — ganti bahasa dalam 1 klik langsung dari tombol `[ID/EN/JA/KO]` di pojok kanan atas notch atau lewat menu Klik Kanan!
 - **🌐 Universal Smart Auto-Hide Tab (Semua Aplikasi)**:

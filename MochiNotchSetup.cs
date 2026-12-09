@@ -6,6 +6,7 @@ using System.Drawing.Text;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -13,7 +14,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch Setup Installer")]
 [assembly: AssemblyDescription("Installer & Uninstaller for MochiNotch Cute Windows Notch")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
 
 namespace MochiNotchSetup
 {
@@ -21,7 +22,7 @@ namespace MochiNotchSetup
     {
         public const string AppId = "MochiNotch";
         public const string AppDisplayName = "MochiNotch - Cute Windows Notch";
-        public const string AppVersion = "1.4.0";
+        public const string AppVersion = "1.5.0";
         public const string AppPublisher = "MochiNotch";
         public const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MochiNotch";
         public const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -29,6 +30,23 @@ namespace MochiNotchSetup
 
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
+
+        public static bool IsCurrentProcessElevated()
+        {
+            try
+            {
+                using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                {
+                    if (id == null) return false;
+                    WindowsPrincipal principal = new WindowsPrincipal(id);
+                    return principal.IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
 
         public static string GetDefaultInstallDir()
         {
@@ -179,11 +197,24 @@ namespace MochiNotchSetup
 
             if (launchNow && File.Exists(targetExe))
             {
-                Process.Start(new ProcessStartInfo(targetExe)
+                if (IsCurrentProcessElevated())
                 {
-                    WorkingDirectory = installDir,
-                    UseShellExecute = true
-                });
+                    // Launch via explorer.exe so MochiNotch runs at normal Medium Integrity,
+                    // ensuring Windows UIPI never blocks Explorer file/folder Drag & Drop!
+                    Process.Start(new ProcessStartInfo("explorer.exe", "\"" + targetExe + "\"")
+                    {
+                        WorkingDirectory = installDir,
+                        UseShellExecute = true
+                    });
+                }
+                else
+                {
+                    Process.Start(new ProcessStartInfo(targetExe)
+                    {
+                        WorkingDirectory = installDir,
+                        UseShellExecute = true
+                    });
+                }
             }
         }
 
@@ -235,6 +266,8 @@ namespace MochiNotchSetup
             if (Directory.Exists(installDir))
             {
                 SafeDeleteFile(Path.Combine(installDir, "MochiNotch.exe"));
+                SafeDeleteFile(Path.Combine(installDir, "MochiNotch.exe.old"));
+                SafeDeleteFile(Path.Combine(installDir, "MochiNotch.exe.ota.tmp"));
                 SafeDeleteFile(Path.Combine(installDir, "mochi.ico"));
 
                 string currentExe = Path.GetFullPath(Application.ExecutablePath);
@@ -594,10 +627,10 @@ namespace MochiNotchSetup
             {
                 g.DrawString("MochiNotch v" + SetupEngine.AppVersion + " ♥", tf, tb, Px(98), Px(26));
                 g.DrawString(L(
-                    "Notch Lucu, Deteksi Lagu, Drop File & Multi-Bahasa",
-                    "Cute Notch, Now Playing, File Drop & Multi-Language",
-                    "かわいいノッチ・曲名検出・一時ファイル・多言語対応",
-                    "귀여운 노치 • 곡 제목 감지 • 파일 드롭 • 다국어"), sf, sb, Px(100), Px(58));
+                    "Notch Lucu, Drop File & Folder, OTA Update & Multi-Bahasa",
+                    "Cute Notch, File/Folder Drop, OTA Update & Multi-Language",
+                    "かわいいノッチ・ファイルドロップ・OTA自動更新・多言語対応",
+                    "귀여운 노치 • 파일/폴더 드롭 • OTA 업데이트 • 다국어"), sf, sb, Px(100), Px(58));
             }
 
             using (Pen bottomLine = new Pen(Color.FromArgb(80, 255, 135, 183), 1f))

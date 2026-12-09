@@ -8,18 +8,20 @@ using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Automation;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
-[assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Now Playing & File Shelf Widget for Windows")]
+[assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Now Playing, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
 
 namespace MochiNotch
 {
@@ -183,6 +185,29 @@ namespace MochiNotch
 
         [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
         public static extern int GetWindowTextLength(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        public const int WM_DROPFILES = 0x0233;
+        public const int WM_COPYDATA = 0x004A;
+        public const int WM_COPYGLOBALDATA = 0x0049;
+        public const uint MSGFLT_ALLOW = 1;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool ChangeWindowMessageFilterEx(IntPtr hWnd, uint msg, uint action, IntPtr changeFilterStruct);
+
+        [DllImport("shell32.dll")]
+        public static extern void DragAcceptFiles(IntPtr hWnd, bool fAccept);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Auto)]
+        public static extern uint DragQueryFile(IntPtr hDrop, uint iFile, StringBuilder lpszFile, int cch);
+
+        [DllImport("shell32.dll")]
+        public static extern void DragFinish(IntPtr hDrop);
 
         [DllImport("user32.dll")]
         public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
@@ -443,14 +468,34 @@ namespace MochiNotch
         private string pendingDragZoneId = null;
         private Point pendingDragStartPt = Point.Empty;
 
-        // Global upward file-drag wake detector (wakes notch when dragging files upward from Explorer/Desktop)
+        // Global file/folder drag proximity detector (wakes & expands notch when dragging files/folders toward notch area)
         private bool wasGlobalLeftMouseDown = false;
         private Point globalMouseDownScreenPt = Point.Empty;
         private float externalDragWakeHoldTimer = 0f;
+        private bool autoExpandedByDragApproach = false;
+        private bool prePreviewQueriedThisDrag = false;
 
         // Multi-language (0 = ID, 1 = EN, 2 = JA, 3 = KO)
         private int langIndex = 0;
         private const string SettingsRegKey = @"Software\MochiNotch";
+
+        // GitHub Releases OTA Auto-Updater
+        public const string AppVersionString = "1.5.0";
+        private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
+        private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
+        private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
+        private volatile bool otaUpdateAvailable = false;
+        private volatile string otaLatestVersion = "";
+        private volatile string otaDownloadExeUrl = "";
+        private volatile string otaDownloadSetupUrl = "";
+        private volatile bool otaIsChecking = false;
+        private volatile bool otaIsDownloading = false;
+        private volatile int otaDownloadPercent = 0;
+        private volatile bool otaCheckedOnce = false;
+        private volatile string pendingUiSpeechFromBg = null;
+        private volatile bool pendingRebuildMenuFromBg = false;
+        private readonly bool launchedAfterOta;
+        private Thread otaCheckerThread;
 
         // Live Now-Playing Media Detection (SMTC WinRT + Win32 Window Title Fallback)
         private volatile string nowPlayingTitle = "";
@@ -563,8 +608,13 @@ namespace MochiNotch
             return pool[rng.Next(pool.Length)];
         }
 
-        public MochiNotchForm()
+        public MochiNotchForm() : this(false)
         {
+        }
+
+        public MochiNotchForm(bool otaJustUpdated)
+        {
+            launchedAfterOta = otaJustUpdated;
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
             {
                 S = Math.Max(1.0f, g.DpiX / 96.0f);
@@ -664,9 +714,24 @@ namespace MochiNotch
             };
 
             SampleSystemStats();
-            UpdateTimeGreeting();
+            if (launchedAfterOta)
+            {
+                happyTimer = 2.4f;
+                isExpanded = true;
+                SetSpeech(L(
+                    "Yeay! Berhasil update OTA ke v" + AppVersionString + "~ (^ω^) ♥♥",
+                    "Yay! Successfully updated via OTA to v" + AppVersionString + "~ (^ω^) ♥♥",
+                    "やったー！ v" + AppVersionString + " へOTAアップデート完了~ (^ω^) ♥♥",
+                    "야호! v" + AppVersionString + " OTA 업데이트 완료~ (^ω^) ♥♥"));
+                SpawnHearts(12);
+            }
+            else
+            {
+                UpdateTimeGreeting();
+            }
             StartBrowserTabScanner();
             StartMediaSessionScanner();
+            StartOtaBackgroundChecker();
 
             frameTimer = new System.Windows.Forms.Timer();
             frameTimer.Interval = 16; // ~60 FPS smooth spring & eye tracking
@@ -683,6 +748,69 @@ namespace MochiNotch
                               NativeMethods.WS_EX_TOPMOST |
                               NativeMethods.WS_EX_TOOLWINDOW;
                 return cp;
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try
+            {
+                // Allow WM_DROPFILES across UIPI even if user manually runs MochiNotch as Administrator!
+                NativeMethods.DragAcceptFiles(Handle, true);
+                NativeMethods.ChangeWindowMessageFilterEx(Handle, NativeMethods.WM_DROPFILES, NativeMethods.MSGFLT_ALLOW, IntPtr.Zero);
+                NativeMethods.ChangeWindowMessageFilterEx(Handle, NativeMethods.WM_COPYDATA, NativeMethods.MSGFLT_ALLOW, IntPtr.Zero);
+                NativeMethods.ChangeWindowMessageFilterEx(Handle, NativeMethods.WM_COPYGLOBALDATA, NativeMethods.MSGFLT_ALLOW, IntPtr.Zero);
+            }
+            catch
+            {
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == NativeMethods.WM_DROPFILES)
+            {
+                HandleWmDropFiles(m.WParam);
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        private void HandleWmDropFiles(IntPtr hDrop)
+        {
+            if (hDrop == IntPtr.Zero) return;
+            try
+            {
+                uint count = NativeMethods.DragQueryFile(hDrop, 0xFFFFFFFF, null, 0);
+                if (count > 0)
+                {
+                    List<string> paths = new List<string>((int)count);
+                    StringBuilder sb = new StringBuilder(1024);
+                    for (uint i = 0; i < count; i++)
+                    {
+                        sb.Length = 0;
+                        if (NativeMethods.DragQueryFile(hDrop, i, sb, sb.Capacity) > 0)
+                        {
+                            paths.Add(sb.ToString());
+                        }
+                    }
+                    if (paths.Count > 0)
+                    {
+                        isDragOverShelf = false;
+                        autoExpandedByDragApproach = false;
+                        ClearIncomingDropPreview();
+                        AcceptDroppedPaths(paths.ToArray());
+                    }
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                try { NativeMethods.DragFinish(hDrop); } catch { }
             }
         }
 
@@ -1013,6 +1141,29 @@ namespace MochiNotch
             };
             menu.Items.Add(hideItem);
 
+            string otaMenuLabel = otaUpdateAvailable
+                ? L("♥ Update Baru v" + otaLatestVersion + " Tersedia! (Klik Install OTA)",
+                    "♥ New Update v" + otaLatestVersion + " Available! (Click to OTA Update)",
+                    "♥ 新バージョン v" + otaLatestVersion + " あり！(クリックでOTA更新)",
+                    "♥ 새 버전 v" + otaLatestVersion + " 출시! (클릭하여 OTA 업데이트)")
+                : L("• Cek Update OTA GitHub (v" + AppVersionString + ")",
+                    "• Check GitHub OTA Update (v" + AppVersionString + ")",
+                    "• GitHub OTAアップデート確認 (v" + AppVersionString + ")",
+                    "• GitHub OTA 업데이트 확인 (v" + AppVersionString + ")");
+            ToolStripMenuItem otaItem = new ToolStripMenuItem(otaMenuLabel);
+            otaItem.Click += (s, e) =>
+            {
+                isHiddenToTray = false;
+                Show();
+                isExpanded = true;
+                activeTab = 3;
+                if (otaUpdateAvailable)
+                    StartOtaDownloadAndApply();
+                else
+                    TriggerManualOtaCheck();
+            };
+            menu.Items.Add(otaItem);
+
             menu.Items.Add(new ToolStripSeparator());
 
             ToolStripMenuItem exitItem = new ToolStripMenuItem(L(
@@ -1240,6 +1391,19 @@ namespace MochiNotch
                 if (isDir)
                 {
                     folderCount++;
+                    try
+                    {
+                        int subItems = Directory.GetFileSystemEntries(raw).Length;
+                        itemInfo = L(
+                            "Folder • " + subItems + " item",
+                            "Folder • " + subItems + " items",
+                            "フォルダ • " + subItems + "項目",
+                            "폴더 • " + subItems + "개 항목");
+                    }
+                    catch
+                    {
+                        itemInfo = L("Folder", "Folder", "フォルダ", "폴더");
+                    }
                 }
                 else
                 {
@@ -1304,12 +1468,17 @@ namespace MochiNotch
 
             if (incomingTotalCount == 1)
             {
+                bool onlyFolder = (folderCount == 1);
+                string kindId = onlyFolder ? "Folder" : "File";
+                string kindEn = onlyFolder ? "Folder" : "File";
+                string kindJa = onlyFolder ? "フォルダ" : "ファイル";
+                string kindKo = onlyFolder ? "폴더" : "파일";
                 string szPart = string.IsNullOrEmpty(incomingTotalSizeText) ? "" : (" (" + incomingTotalSizeText + ")");
                 SetSpeech(L(
-                    "Terdeteksi: \"" + firstName + "\"" + szPart + " — Lepas buat simpan! ♥",
-                    "Detected: \"" + firstName + "\"" + szPart + " — Drop to save! ♥",
-                    "検出: 「" + firstName + "」" + szPart + " — 離して保存！ ♥",
-                    "감지됨: \"" + firstName + "\"" + szPart + " — 놓아서 저장! ♥"));
+                    "Terdeteksi " + kindId + ": \"" + firstName + "\"" + szPart + " — Lepas buat simpan! ♥",
+                    "Detected " + kindEn + ": \"" + firstName + "\"" + szPart + " — Drop to save! ♥",
+                    kindJa + "検出: 「" + firstName + "」" + szPart + " — 離して保存！ ♥",
+                    kindKo + " 감지됨: \"" + firstName + "\"" + szPart + " — 놓아서 저장! ♥"));
             }
             else if (incomingTotalCount > 1)
             {
@@ -1330,10 +1499,58 @@ namespace MochiNotch
             return string.Format("{0:0.00} GB", len / (1024.0 * 1024.0 * 1024.0));
         }
 
+        private static string[] ExtractDropPathsFromDataObject(IDataObject data)
+        {
+            if (data == null) return null;
+            try
+            {
+                if (data.GetDataPresent(DataFormats.FileDrop))
+                {
+                    string[] arr = data.GetData(DataFormats.FileDrop) as string[];
+                    if (arr != null && arr.Length > 0) return arr;
+                }
+                if (data.GetDataPresent("FileNameW"))
+                {
+                    string[] arr = data.GetData("FileNameW") as string[];
+                    if (arr != null && arr.Length > 0) return arr;
+                }
+                if (data.GetDataPresent("FileName"))
+                {
+                    string[] arr = data.GetData("FileName") as string[];
+                    if (arr != null && arr.Length > 0) return arr;
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        private void AcceptDroppedPaths(string[] paths)
+        {
+            if (paths == null || paths.Length == 0) return;
+            int added = AddDroppedFiles(paths);
+            isExpanded = true;
+            activeTab = 1;
+            happyTimer = 1.6f;
+            TriggerPetBounce(0.38f);
+            SpawnHearts(7);
+            SetSpeech(added > 0
+                ? L("Asyik! " + droppedFiles.Count + " item tersimpan di kantong sementara~ ♥",
+                    "Yay! " + droppedFiles.Count + " items stored in temporary shelf~ ♥",
+                    "やった！ " + droppedFiles.Count + "個を一時ポケットに保存したよ~ ♥",
+                    "야호! " + droppedFiles.Count + "개 항목이 임시 보관함에 저장됐어요~ ♥")
+                : L("File/folder ini sudah ada di kantong sementara yaa~ ♪",
+                    "This file/folder is already in your temporary shelf~ ♪",
+                    "このアイテムはもうポケットに入っているよ~ ♪",
+                    "이 항목은 이미 임시 보관함에 있어요~ ♪"));
+        }
+
         protected override void OnDragEnter(DragEventArgs drgevent)
         {
             base.OnDragEnter(drgevent);
-            if (drgevent.Data != null && drgevent.Data.GetDataPresent(DataFormats.FileDrop))
+            string[] previewPaths = ExtractDropPathsFromDataObject(drgevent.Data);
+            if (previewPaths != null && previewPaths.Length > 0)
             {
                 drgevent.Effect = DragDropEffects.Copy;
                 if (!isPerformingFileDragOut)
@@ -1343,21 +1560,7 @@ namespace MochiNotch
                     isExpanded = true;
                     activeTab = 1;
                     TriggerPetBounce(0.28f);
-
-                    string[] previewPaths = null;
-                    try { previewPaths = drgevent.Data.GetData(DataFormats.FileDrop) as string[]; } catch { }
-                    if (previewPaths != null && previewPaths.Length > 0)
-                    {
-                        PopulateIncomingDropPreview(previewPaths);
-                    }
-                    else
-                    {
-                        SetSpeech(L(
-                            "Sini lepas filenya, aku simpenin sementara~ (^ω^) ♥",
-                            "Drop your files here, I'll hold them for you~ (^ω^) ♥",
-                            "ここにファイルをドロップしてね、一時保管するよ~ (^ω^) ♥",
-                            "여기에 파일을 놓으면 임시로 보관해 줄게요~ (^ω^) ♥"));
-                    }
+                    PopulateIncomingDropPreview(previewPaths);
                 }
             }
             else
@@ -1369,14 +1572,22 @@ namespace MochiNotch
         protected override void OnDragOver(DragEventArgs drgevent)
         {
             base.OnDragOver(drgevent);
-            if (drgevent.Data != null && drgevent.Data.GetDataPresent(DataFormats.FileDrop))
+            bool hasFiles = (drgevent.Data != null) &&
+                            (drgevent.Data.GetDataPresent(DataFormats.FileDrop) || drgevent.Data.GetDataPresent("FileNameW"));
+            if (hasFiles)
             {
                 drgevent.Effect = DragDropEffects.Copy;
-                if (!isPerformingFileDragOut && !isDragOverShelf)
+                if (!isPerformingFileDragOut)
                 {
-                    isDragOverShelf = true;
-                    isExpanded = true;
-                    activeTab = 1;
+                    if (!isDragOverShelf || incomingPreviewItems.Count == 0)
+                    {
+                        isDragOverShelf = true;
+                        isExpanded = true;
+                        activeTab = 1;
+                        string[] paths = ExtractDropPathsFromDataObject(drgevent.Data);
+                        if (paths != null && paths.Length > 0 && incomingPreviewItems.Count == 0)
+                            PopulateIncomingDropPreview(paths);
+                    }
                 }
             }
             else
@@ -1389,37 +1600,24 @@ namespace MochiNotch
         {
             base.OnDragLeave(e);
             isDragOverShelf = false;
-            ClearIncomingDropPreview();
+            if (!autoExpandedByDragApproach)
+            {
+                ClearIncomingDropPreview();
+            }
         }
 
         protected override void OnDragDrop(DragEventArgs drgevent)
         {
             base.OnDragDrop(drgevent);
             isDragOverShelf = false;
+            autoExpandedByDragApproach = false;
             ClearIncomingDropPreview();
             if (isPerformingFileDragOut) return;
 
-            if (drgevent.Data != null && drgevent.Data.GetDataPresent(DataFormats.FileDrop))
+            string[] paths = ExtractDropPathsFromDataObject(drgevent.Data);
+            if (paths != null && paths.Length > 0)
             {
-                string[] paths = drgevent.Data.GetData(DataFormats.FileDrop) as string[];
-                if (paths != null && paths.Length > 0)
-                {
-                    int added = AddDroppedFiles(paths);
-                    isExpanded = true;
-                    activeTab = 1;
-                    happyTimer = 1.6f;
-                    TriggerPetBounce(0.38f);
-                    SpawnHearts(7);
-                    SetSpeech(added > 0
-                        ? L("Asyik! " + droppedFiles.Count + " file tersimpan di kantong sementara~ ♥",
-                            "Yay! " + droppedFiles.Count + " files stored in temporary shelf~ ♥",
-                            "やった！ " + droppedFiles.Count + "個のファイルを一時ポケットに保存したよ~ ♥",
-                            "야호! " + droppedFiles.Count + "개 파일이 임시 보관함에 저장됐어요~ ♥")
-                        : L("File ini sudah ada di kantong sementara yaa~ ♪",
-                            "This file is already in your temporary shelf~ ♪",
-                            "このファイルはもうポケットに入っているよ~ ♪",
-                            "이 파일은 이미 임시 보관함에 있어요~ ♪"));
-                }
+                AcceptDroppedPaths(paths);
             }
         }
 
@@ -1572,6 +1770,12 @@ namespace MochiNotch
                     break;
                 case "btn_lang":
                     SwitchLanguage(langIndex + 1);
+                    break;
+                case "btn_ota":
+                    if (otaUpdateAvailable)
+                        StartOtaDownloadAndApply();
+                    else
+                        TriggerManualOtaCheck();
                     break;
                 case "btn_pet_switch":
                     SwitchMascot(mascotIndex + 1);
@@ -1736,10 +1940,25 @@ namespace MochiNotch
                 string name = Path.GetFileName(rawPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
                 if (string.IsNullOrEmpty(name)) name = rawPath;
 
-                string sizeText = "Folder";
+                string sizeText = L("Folder", "Folder", "フォルダ", "폴더");
                 Bitmap iconBmp = null;
 
-                if (isFile)
+                if (isDir)
+                {
+                    try
+                    {
+                        int subItems = Directory.GetFileSystemEntries(rawPath).Length;
+                        sizeText = L(
+                            "Folder (" + subItems + ")",
+                            "Folder (" + subItems + ")",
+                            "フォルダ(" + subItems + ")",
+                            "폴더 (" + subItems + ")");
+                    }
+                    catch
+                    {
+                    }
+                }
+                else if (isFile)
                 {
                     try
                     {
@@ -1991,34 +2210,99 @@ namespace MochiNotch
             const float dt = 0.016f;
             animTime += dt;
 
-            // Check cursor proximity & upward file-drag auto-wake sensor
+            // Process cross-thread UI notifications safely on WinForms UI thread
+            string bgSpeech = pendingUiSpeechFromBg;
+            if (!string.IsNullOrEmpty(bgSpeech))
+            {
+                pendingUiSpeechFromBg = null;
+                TriggerPetBounce(0.26f);
+                SpawnSparkles(6);
+                SetSpeech(bgSpeech);
+            }
+            if (pendingRebuildMenuFromBg)
+            {
+                pendingRebuildMenuFromBg = false;
+                RebuildContextMenu();
+            }
+
+            // Check cursor proximity & active File/Folder Drag Approach Detector!
             Point screenMouse = Cursor.Position;
             Point clientMouse = PointToClient(screenMouse);
             bool insideBounds = IsPointInsideNotch(clientMouse.X, clientMouse.Y);
 
-            bool leftMouseDownNow = (Control.MouseButtons & MouseButtons.Left) == MouseButtons.Left;
-            if (leftMouseDownNow && !wasGlobalLeftMouseDown)
+            bool anyDragButtonDown = (Control.MouseButtons & (MouseButtons.Left | MouseButtons.Right)) != 0;
+            if (anyDragButtonDown && !wasGlobalLeftMouseDown)
             {
                 globalMouseDownScreenPt = screenMouse;
+                prePreviewQueriedThisDrag = false;
             }
-            wasGlobalLeftMouseDown = leftMouseDownNow;
+            wasGlobalLeftMouseDown = anyDragButtonDown;
 
-            if (leftMouseDownNow && !isDraggingNotch && !isPerformingFileDragOut)
+            if (anyDragButtonDown && !isDraggingNotch && !isPerformingFileDragOut)
             {
-                // If user started dragging from below the top bar (e.g. dragging a file from Explorer/Desktop)
-                // and brings cursor near the top-center notch zone, wake & widen the notch to catch the drop!
-                if (globalMouseDownScreenPt.Y > monTopScreen + PxI(75) &&
-                    screenMouse.Y <= monTopScreen + PxI(58) &&
-                    Math.Abs(screenMouse.X - notchScreenCenterX) <= PxI(185))
+                // Detect Windows Shell drag image ("SysDragImage" exists whenever dragging files/folders in Explorer/Desktop!)
+                IntPtr sysDragHwnd = NativeMethods.FindWindow("SysDragImage", null);
+                bool shellFileDragActive = (sysDragHwnd != IntPtr.Zero && NativeMethods.IsWindowVisible(sysDragHwnd));
+                bool upwardMouseDrag = (globalMouseDownScreenPt.Y > monTopScreen + PxI(68));
+
+                int approachHalfW = PxI(246);
+                int approachMaxY = monTopScreen + PxI((shellFileDragActive || isExpanded || autoExpandedByDragApproach) ? 242 : 112);
+
+                bool inNotchApproachZone =
+                    Math.Abs(screenMouse.X - notchScreenCenterX) <= approachHalfW &&
+                    screenMouse.Y >= monTopScreen - PxI(4) &&
+                    screenMouse.Y <= approachMaxY;
+
+                if ((shellFileDragActive || upwardMouseDrag) && inNotchApproachZone)
                 {
-                    externalDragWakeHoldTimer = 0.45f;
+                    externalDragWakeHoldTimer = 0.50f;
                     isBrowserPeekAwake = true;
+
+                    // Immediately expand open to the Drop File tab so the full 456x232 notch catches the dragged file/folder!
+                    if (!isExpanded || activeTab != 1)
+                    {
+                        isExpanded = true;
+                        activeTab = 1;
+                        autoExpandedByDragApproach = true;
+                        TriggerPetBounce(0.24f);
+                    }
+
+                    // Pre-detect selected file/folder paths directly from the active Explorer window even before OnDragEnter!
+                    if (!prePreviewQueriedThisDrag && incomingPreviewItems.Count == 0)
+                    {
+                        prePreviewQueriedThisDrag = true;
+                        string[] explorerSel = TryQueryActiveExplorerSelection();
+                        if (explorerSel != null && explorerSel.Length > 0)
+                        {
+                            PopulateIncomingDropPreview(explorerSel);
+                        }
+                    }
+                }
+                else if (autoExpandedByDragApproach && !isDragOverShelf)
+                {
+                    // User slid the dragged file away from the notch area without dropping -> collapse back smoothly
+                    bool farAway = Math.Abs(screenMouse.X - notchScreenCenterX) > PxI(275) ||
+                                   screenMouse.Y > monTopScreen + PxI(275);
+                    if (farAway && !isPinned)
+                    {
+                        autoExpandedByDragApproach = false;
+                        isExpanded = false;
+                        ClearIncomingDropPreview();
+                    }
                 }
             }
-            else if (!leftMouseDownNow)
+            else if (!anyDragButtonDown)
             {
+                prePreviewQueriedThisDrag = false;
                 if (externalDragWakeHoldTimer > 0f)
                     externalDragWakeHoldTimer = Math.Max(0f, externalDragWakeHoldTimer - dt * 2f);
+                if (autoExpandedByDragApproach && !isDragOverShelf)
+                {
+                    autoExpandedByDragApproach = false;
+                    ClearIncomingDropPreview();
+                    if (!isPinned && !insideBounds)
+                        isExpanded = false;
+                }
             }
 
             if (externalDragWakeHoldTimer > 0f)
@@ -2156,9 +2440,9 @@ namespace MochiNotch
                 targetH = Px(38);
             }
 
-            // Smooth critically-damped bouncy spring physics
-            float stiffness = isExpanded ? 0.20f : 0.22f;
-            float damping = isExpanded ? 0.72f : 0.74f;
+            // Smooth critically-damped bouncy spring physics (snappier when auto-opening to catch an incoming dragged file!)
+            float stiffness = autoExpandedByDragApproach ? 0.34f : (isExpanded ? 0.20f : 0.22f);
+            float damping = autoExpandedByDragApproach ? 0.70f : (isExpanded ? 0.72f : 0.74f);
             velW = (velW + (targetW - curW) * stiffness) * damping;
             velH = (velH + (targetH - curH) * stiffness) * damping;
             curW += velW;
@@ -2560,17 +2844,19 @@ namespace MochiNotch
 
             DrawKawaiiMascot(g, petBox.X + petBox.Width * 0.5f, petBox.Y + petBox.Height * 0.55f, Px(22f), clientMouse, alpha);
 
-            // Top-right mini round action buttons: Lang, Pet Switch, Theme, Pin, Close
+            // Top-right mini round action buttons: (OTA Update badge if available), Lang, Pet Switch, Theme, Pin, Close
             float btnSize = Px(24);
             float btnGap = Px(4);
-            string[] topIds = { "btn_close", "btn_pin", "btn_theme", "btn_pet_switch", "btn_lang" };
+            string[] topIds = (otaUpdateAvailable || otaIsDownloading)
+                ? new string[] { "btn_close", "btn_pin", "btn_theme", "btn_pet_switch", "btn_lang", "btn_ota" }
+                : new string[] { "btn_close", "btn_pin", "btn_theme", "btn_pet_switch", "btn_lang" };
             float curBtnRight = right;
             for (int i = 0; i < topIds.Length; i++)
             {
-                float bw = (topIds[i] == "btn_lang") ? Px(28) : btnSize;
+                float bw = (topIds[i] == "btn_ota") ? Px(44) : ((topIds[i] == "btn_lang") ? Px(28) : btnSize);
                 RectangleF br = new RectangleF(curBtnRight - bw, Px(12), bw, btnSize);
                 hitZones.Add(new HitZone(topIds[i], br));
-                bool activePin = (topIds[i] == "btn_pin" && isPinned);
+                bool activePin = (topIds[i] == "btn_pin" && isPinned) || (topIds[i] == "btn_ota");
                 DrawTopVectorPill(g, th, br, topIds[i], hoveredZoneId == topIds[i] || activePin, alpha);
                 curBtnRight -= (bw + btnGap);
             }
@@ -2681,8 +2967,8 @@ namespace MochiNotch
 
         private void DrawFileShelfTab(Graphics g, NotchTheme th, RectangleF area, float alpha)
         {
-            // Live Incoming Drag-and-Drop File Preview Overlay (detects & previews exact incoming files BEFORE drop!)
-            if (isDragOverShelf)
+            // Live Incoming Drag-and-Drop File/Folder Preview Overlay (shows immediately on drag approach or drag enter!)
+            if (isDragOverShelf || autoExpandedByDragApproach)
             {
                 DrawIncomingDropPreview(g, th, area, alpha);
                 return;
@@ -3209,12 +3495,12 @@ namespace MochiNotch
             float rowW = area.Width - Px(28);
 
             // Row 1: CPU
-            DrawStatRow(g, th, rowX, area.Y + Px(11), rowW,
+            DrawCompactStatRow(g, th, rowX, area.Y + Px(6), rowW,
                 L("• Prosesor (CPU)", "• Processor (CPU)", "• プロセッサ (CPU)", "• 프로세서 (CPU)"),
                 string.Format("{0:0}%", cpuPercent), cpuPercent / 100f, alpha);
 
             // Row 2: RAM
-            DrawStatRow(g, th, rowX, area.Y + Px(39), rowW,
+            DrawCompactStatRow(g, th, rowX, area.Y + Px(28), rowW,
                 L("• Memori (RAM)", "• Memory (RAM)", "• メモリ (RAM)", "• 메모리 (RAM)"),
                 string.Format("{0:0.0}/{1:0} GB ({2:0}%)", ramUsedGb, ramTotalGb, ramPercent), ramPercent / 100f, alpha);
 
@@ -3227,13 +3513,42 @@ namespace MochiNotch
             string batVal = hasBattery
                 ? (batteryPercent + "%")
                 : L("AC Aktif ♥", "AC Active ♥", "AC 接続中 ♥", "AC 활성 ♥");
-            DrawStatRow(g, th, rowX, area.Y + Px(67), rowW,
+            DrawCompactStatRow(g, th, rowX, area.Y + Px(50), rowW,
                 batLabel, batVal, batteryPercent / 100f, alpha);
+
+            // Row 4: Version & GitHub OTA Auto-Update Bar
+            float otaY = area.Y + Px(73);
+            string verStatus = otaUpdateAvailable
+                ? L("♥ Rilis Baru GitHub: v" + otaLatestVersion,
+                    "♥ New GitHub Release: v" + otaLatestVersion,
+                    "♥ 新リリース: v" + otaLatestVersion,
+                    "♥ 새 릴리스: v" + otaLatestVersion)
+                : ("MochiNotch v" + AppVersionString + (otaCheckedOnce ? L(" • Terbaru ♥", " • Up to date ♥", " • 最新 ♥", " • 최신 ♥") : ""));
+
+            using (Font vf = new Font("Segoe UI", 7.6f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush vb = new SolidBrush(WithAlpha(otaUpdateAvailable ? th.Accent : th.TextSecondary, alpha)))
+            {
+                g.DrawString(verStatus, vf, vb, rowX, otaY + Px(3));
+            }
+
+            RectangleF otaBtnR = new RectangleF(area.Right - Px(124), otaY, Px(110), Px(20));
+            hitZones.Add(new HitZone("btn_ota", otaBtnR));
+            string otaBtnTxt;
+            if (otaIsDownloading)
+                otaBtnTxt = L("Unduh ", "DL ", "更新 ", "다운 ") + otaDownloadPercent + "%";
+            else if (otaIsChecking)
+                otaBtnTxt = L("Mengecek...", "Checking...", "確認中...", "확인 중...");
+            else if (otaUpdateAvailable)
+                otaBtnTxt = L("Update OTA ♥", "Install OTA ♥", "OTA更新 ♥", "OTA 설치 ♥");
+            else
+                otaBtnTxt = L("Cek Update OTA", "Check OTA", "更新確認", "업데이트 확인");
+
+            DrawActionButton(g, th, otaBtnR, otaBtnTxt, hoveredZoneId == "btn_ota", otaUpdateAvailable || otaIsDownloading, alpha, 7.3f);
         }
 
-        private void DrawStatRow(Graphics g, NotchTheme th, float x, float y, float w, string label, string val, float ratio, float alpha)
+        private void DrawCompactStatRow(Graphics g, NotchTheme th, float x, float y, float w, string label, string val, float ratio, float alpha)
         {
-            using (Font lf = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font lf = new Font("Segoe UI", 7.6f, FontStyle.Bold, GraphicsUnit.Point))
             using (SolidBrush lb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             using (SolidBrush vb = new SolidBrush(WithAlpha(th.Accent, alpha)))
             {
@@ -3241,7 +3556,7 @@ namespace MochiNotch
                 SizeF vs = g.MeasureString(val, lf);
                 g.DrawString(val, lf, vb, x + w - vs.Width, y);
             }
-            DrawCuteProgressBar(g, th, new RectangleF(x, y + Px(16), w, Px(6.5f)), ratio, alpha);
+            DrawCuteProgressBar(g, th, new RectangleF(x, y + Px(14), w, Px(5.2f)), ratio, alpha);
         }
 
         private void DrawCuteProgressBar(Graphics g, NotchTheme th, RectangleF rect, float ratio, float alpha)
@@ -3272,7 +3587,17 @@ namespace MochiNotch
             float cx = r.X + r.Width * 0.5f;
             float cy = r.Y + r.Height * 0.5f;
 
-            if (id == "btn_lang")
+            if (id == "btn_ota")
+            {
+                string otaShort = otaIsDownloading ? (otaDownloadPercent + "%") : "OTA";
+                using (Font of = new Font("Segoe UI", 7.1f, FontStyle.Bold, GraphicsUnit.Point))
+                using (SolidBrush ob = new SolidBrush(WithAlpha(th.Accent, alpha)))
+                {
+                    StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                    g.DrawString(otaShort, of, ob, r, sf);
+                }
+            }
+            else if (id == "btn_lang")
             {
                 using (Font lf = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point))
                 using (SolidBrush lb = new SolidBrush(fg))
@@ -4652,6 +4977,437 @@ namespace MochiNotch
             return null;
         }
 
+        private static string[] TryQueryActiveExplorerSelection()
+        {
+            try
+            {
+                IntPtr fgHwnd = NativeMethods.GetForegroundWindow();
+                if (fgHwnd == IntPtr.Zero) return null;
+
+                Type shellType = Type.GetTypeFromProgID("Shell.Application");
+                if (shellType == null) return null;
+
+                object shell = Activator.CreateInstance(shellType);
+                try
+                {
+                    object windows = shellType.InvokeMember("Windows", BindingFlags.InvokeMethod, null, shell, null);
+                    if (windows == null) return null;
+
+                    try
+                    {
+                        int count = Convert.ToInt32(windows.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, windows, null));
+                        for (int i = 0; i < count; i++)
+                        {
+                            object win = null;
+                            try
+                            {
+                                win = windows.GetType().InvokeMember("Item", BindingFlags.InvokeMethod, null, windows, new object[] { i });
+                                if (win == null) continue;
+
+                                long hwndVal = Convert.ToInt64(win.GetType().InvokeMember("HWND", BindingFlags.GetProperty, null, win, null));
+                                if (new IntPtr(hwndVal) != fgHwnd)
+                                    continue;
+
+                                object doc = win.GetType().InvokeMember("Document", BindingFlags.GetProperty, null, win, null);
+                                if (doc == null) continue;
+
+                                object selItems = doc.GetType().InvokeMember("SelectedItems", BindingFlags.InvokeMethod, null, doc, null);
+                                if (selItems == null) continue;
+
+                                int selCount = Convert.ToInt32(selItems.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, selItems, null));
+                                if (selCount <= 0) return null;
+
+                                List<string> paths = new List<string>(Math.Min(selCount, 64));
+                                for (int sIdx = 0; sIdx < selCount && sIdx < 64; sIdx++)
+                                {
+                                    object folderItem = selItems.GetType().InvokeMember("Item", BindingFlags.InvokeMethod, null, selItems, new object[] { sIdx });
+                                    if (folderItem != null)
+                                    {
+                                        string p = folderItem.GetType().InvokeMember("Path", BindingFlags.GetProperty, null, folderItem, null) as string;
+                                        if (!string.IsNullOrEmpty(p) && (File.Exists(p) || Directory.Exists(p)))
+                                            paths.Add(p);
+                                        Marshal.FinalReleaseComObject(folderItem);
+                                    }
+                                }
+                                Marshal.FinalReleaseComObject(selItems);
+                                Marshal.FinalReleaseComObject(doc);
+                                return paths.Count > 0 ? paths.ToArray() : null;
+                            }
+                            catch
+                            {
+                            }
+                            finally
+                            {
+                                if (win != null)
+                                {
+                                    try { Marshal.FinalReleaseComObject(win); } catch { }
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        try { Marshal.FinalReleaseComObject(windows); } catch { }
+                    }
+                }
+                finally
+                {
+                    try { Marshal.FinalReleaseComObject(shell); } catch { }
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        private static void EnableTls12()
+        {
+            try
+            {
+                // 3072 = SecurityProtocolType.Tls12
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+            }
+            catch
+            {
+            }
+        }
+
+        private void StartOtaBackgroundChecker()
+        {
+            otaCheckerThread = new Thread(() =>
+            {
+                // Initial quiet check 6 seconds after launch, then every 30 minutes
+                for (int i = 0; i < 12 && !scannerStopping; i++)
+                    Thread.Sleep(500);
+
+                while (!scannerStopping)
+                {
+                    CheckGitHubReleaseOnce(false);
+
+                    // Sleep 30 minutes in 1-second slices so shutdown is instant
+                    for (int s = 0; s < 1800 && !scannerStopping; s++)
+                        Thread.Sleep(1000);
+                }
+            });
+            otaCheckerThread.IsBackground = true;
+            otaCheckerThread.Start();
+        }
+
+        private void TriggerManualOtaCheck()
+        {
+            if (otaIsChecking || otaIsDownloading) return;
+            SetSpeech(L(
+                "Mengecek rilis terbaru di GitHub... ♪",
+                "Checking latest release on GitHub... ♪",
+                "GitHubで最新リリースを確認中... ♪",
+                "GitHub에서 최신 릴리스 확인 중... ♪"));
+            Thread t = new Thread(() => CheckGitHubReleaseOnce(true));
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void CheckGitHubReleaseOnce(bool manualTrigger)
+        {
+            if (otaIsChecking || otaIsDownloading) return;
+            otaIsChecking = true;
+            try
+            {
+                EnableTls12();
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(GitHubLatestApiUrl);
+                req.Method = "GET";
+                req.UserAgent = "MochiNotch-Windows-OTA/" + AppVersionString;
+                req.Accept = "application/vnd.github+json";
+                req.Timeout = 12000;
+                req.ReadWriteTimeout = 12000;
+
+                string json;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    json = sr.ReadToEnd();
+                }
+
+                otaCheckedOnce = true;
+
+                Match tagMatch = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"([^\"]+)\"");
+                if (!tagMatch.Success)
+                {
+                    if (manualTrigger)
+                        pendingUiSpeechFromBg = L("Belum ada rilis baru di GitHub~ ♥", "No new release found on GitHub~ ♥", "新しいリリースはまだないよ~ ♥", "새 릴리스가 아직 없어요~ ♥");
+                    return;
+                }
+
+                string rawTag = tagMatch.Groups[1].Value.Trim();
+                string cleanRemoteVer = NormalizeVersionString(rawTag);
+
+                string foundExeUrl = "";
+                string foundSetupUrl = "";
+                MatchCollection urlMatches = Regex.Matches(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+)\"");
+                foreach (Match m in urlMatches)
+                {
+                    string u = m.Groups[1].Value;
+                    if (u.EndsWith("/MochiNotch.exe", StringComparison.OrdinalIgnoreCase))
+                        foundExeUrl = u;
+                    else if (u.EndsWith("/MochiNotchSetup.exe", StringComparison.OrdinalIgnoreCase))
+                        foundSetupUrl = u;
+                }
+
+                if (IsRemoteVersionNewer(cleanRemoteVer, AppVersionString))
+                {
+                    bool wasAlreadyNotified = otaUpdateAvailable && (otaLatestVersion == cleanRemoteVer);
+                    otaLatestVersion = cleanRemoteVer;
+                    otaDownloadExeUrl = !string.IsNullOrEmpty(foundExeUrl) ? foundExeUrl : GitHubFallbackExeUrl;
+                    otaDownloadSetupUrl = !string.IsNullOrEmpty(foundSetupUrl) ? foundSetupUrl : GitHubFallbackSetupUrl;
+                    otaUpdateAvailable = true;
+                    pendingRebuildMenuFromBg = true;
+
+                    if (manualTrigger || !wasAlreadyNotified)
+                    {
+                        pendingUiSpeechFromBg = L(
+                            "Rilis baru v" + cleanRemoteVer + " tersedia di GitHub! Klik tombol OTA buat update~ ♥",
+                            "New release v" + cleanRemoteVer + " on GitHub! Click OTA button to update~ ♥",
+                            "新バージョン v" + cleanRemoteVer + " が公開中！OTAボタンで更新できるよ~ ♥",
+                            "새 버전 v" + cleanRemoteVer + " 출시! OTA 버튼으로 자동 업데이트하세요~ ♥");
+                    }
+                }
+                else
+                {
+                    otaUpdateAvailable = false;
+                    if (manualTrigger)
+                    {
+                        pendingUiSpeechFromBg = L(
+                            "MochiNotch v" + AppVersionString + " sudah versi paling baru! (^ω^) ♥",
+                            "MochiNotch v" + AppVersionString + " is already the latest version! (^ω^) ♥",
+                            "MochiNotch v" + AppVersionString + " は最新バージョンだよ！ (^ω^) ♥",
+                            "MochiNotch v" + AppVersionString + " 이미 최신 버전이에요! (^ω^) ♥");
+                    }
+                }
+            }
+            catch
+            {
+                if (manualTrigger)
+                {
+                    pendingUiSpeechFromBg = L(
+                        "Gagal cek GitHub (periksa koneksi internet yaa)~",
+                        "Could not reach GitHub (check your internet connection)~",
+                        "GitHubに接続できなかったよ (通信を確認してね)~",
+                        "GitHub에 연결할 수 없어요 (인터넷 연결을 확인하세요)~");
+                }
+            }
+            finally
+            {
+                otaIsChecking = false;
+            }
+        }
+
+        private static string NormalizeVersionString(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "0.0.0";
+            string s = raw.Trim();
+            if (s.StartsWith("v", StringComparison.OrdinalIgnoreCase))
+                s = s.Substring(1);
+            int dash = s.IndexOf('-');
+            if (dash > 0) s = s.Substring(0, dash);
+            return s.Trim();
+        }
+
+        private static bool IsRemoteVersionNewer(string remoteVer, string localVer)
+        {
+            try
+            {
+                Version rv = new Version(NormalizeVersionString(remoteVer));
+                Version lv = new Version(NormalizeVersionString(localVer));
+                return rv.CompareTo(lv) > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void StartOtaDownloadAndApply()
+        {
+            if (otaIsDownloading) return;
+            otaIsDownloading = true;
+            otaDownloadPercent = 0;
+
+            string targetVer = string.IsNullOrEmpty(otaLatestVersion) ? "latest" : otaLatestVersion;
+            SetSpeech(L(
+                "Mengunduh update OTA v" + targetVer + " dari GitHub... ♥",
+                "Downloading OTA update v" + targetVer + " from GitHub... ♥",
+                "GitHubから v" + targetVer + " をダウンロード中... ♥",
+                "GitHub에서 v" + targetVer + " OTA 다운로드 중... ♥"));
+
+            Thread dlThread = new Thread(() =>
+            {
+                string tempExe = Path.Combine(Path.GetTempPath(), "MochiNotch_ota_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".exe");
+                try
+                {
+                    EnableTls12();
+                    string url = !string.IsNullOrEmpty(otaDownloadExeUrl) ? otaDownloadExeUrl : GitHubFallbackExeUrl;
+                    DownloadFileWithProgress(url, tempExe);
+
+                    // Validate PE header ("MZ") and minimum size
+                    FileInfo fi = new FileInfo(tempExe);
+                    if (!fi.Exists || fi.Length < 32768)
+                        throw new InvalidDataException("Downloaded binary too small.");
+
+                    byte[] hdr = new byte[2];
+                    using (FileStream checkFs = new FileStream(tempExe, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    {
+                        if (checkFs.Read(hdr, 0, 2) != 2 || hdr[0] != 0x4D || hdr[1] != 0x5A)
+                            throw new InvalidDataException("Invalid Windows executable header.");
+                    }
+
+                    // Update Programs and Features DisplayVersion if installed
+                    const string uninstKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MochiNotch";
+                    string curExe = Path.GetFullPath(Application.ExecutablePath);
+                    string curDir = Path.GetDirectoryName(curExe) ?? "";
+                    try
+                    {
+                        using (RegistryKey uk = Registry.CurrentUser.OpenSubKey(uninstKeyPath, true))
+                        {
+                            if (uk != null && !string.IsNullOrEmpty(otaLatestVersion))
+                            {
+                                uk.SetValue("DisplayVersion", otaLatestVersion, RegistryValueKind.String);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+
+                    // Best-effort update Uninstall.exe in install folder if present
+                    string localUninstaller = Path.Combine(curDir, "Uninstall.exe");
+                    if (File.Exists(localUninstaller) && !string.IsNullOrEmpty(otaDownloadSetupUrl))
+                    {
+                        try
+                        {
+                            string tmpSetup = tempExe + ".setup.exe";
+                            DownloadFileSimple(otaDownloadSetupUrl, tmpSetup);
+                            if (File.Exists(tmpSetup) && new FileInfo(tmpSetup).Length > 40000)
+                            {
+                                File.Copy(tmpSetup, localUninstaller, true);
+                            }
+                            try { File.Delete(tmpSetup); } catch { }
+                        }
+                        catch
+                        {
+                        }
+                    }
+
+                    SaveUserSettings();
+
+                    // Seamless NTFS live self-swap & relaunch!
+                    bool swappedInPlace = false;
+                    string oldBackup = curExe + ".old";
+                    try
+                    {
+                        if (File.Exists(oldBackup)) File.Delete(oldBackup);
+                        File.Move(curExe, oldBackup);
+                        File.Copy(tempExe, curExe, true);
+                        try { File.Delete(tempExe); } catch { }
+                        swappedInPlace = true;
+                    }
+                    catch
+                    {
+                        swappedInPlace = false;
+                    }
+
+                    if (swappedInPlace)
+                    {
+                        Process.Start(new ProcessStartInfo(curExe, "--ota-relaunch")
+                        {
+                            WorkingDirectory = curDir,
+                            UseShellExecute = true
+                        });
+                    }
+                    else
+                    {
+                        // Fallback delayed copy helper via hidden cmd.exe
+                        string cmdArgs = "/c ping 127.0.0.1 -n 3 > nul & copy /y \"" + tempExe + "\" \"" + curExe + "\" > nul & del /f /q \"" + tempExe + "\" > nul & start \"\" \"" + curExe + "\" --ota-relaunch";
+                        Process.Start(new ProcessStartInfo("cmd.exe", cmdArgs)
+                        {
+                            CreateNoWindow = true,
+                            UseShellExecute = false,
+                            WindowStyle = ProcessWindowStyle.Hidden
+                        });
+                    }
+
+                    try
+                    {
+                        BeginInvoke(new Action(() =>
+                        {
+                            if (trayIcon != null) trayIcon.Visible = false;
+                            Application.Exit();
+                        }));
+                    }
+                    catch
+                    {
+                        Environment.Exit(0);
+                    }
+                }
+                catch
+                {
+                    try { if (File.Exists(tempExe)) File.Delete(tempExe); } catch { }
+                    otaIsDownloading = false;
+                    pendingUiSpeechFromBg = L(
+                        "Gagal mengunduh update OTA, coba lagi sebentar yaa~",
+                        "OTA download failed, please try again in a moment~",
+                        "OTAダウンロードに失敗したよ、もう一度試してね~",
+                        "OTA 다운로드에 실패했어요. 잠시 후 다시 시도해 주세요~");
+                }
+            });
+            dlThread.IsBackground = true;
+            dlThread.Start();
+        }
+
+        private void DownloadFileWithProgress(string url, string destPath)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.UserAgent = "MochiNotch-Windows-OTA/" + AppVersionString;
+            req.AllowAutoRedirect = true;
+            req.Timeout = 20000;
+            req.ReadWriteTimeout = 20000;
+
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (Stream netStream = resp.GetResponseStream())
+            using (FileStream fs = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                long total = resp.ContentLength;
+                byte[] buf = new byte[8192];
+                long readSoFar = 0;
+                int n;
+                while ((n = netStream.Read(buf, 0, buf.Length)) > 0)
+                {
+                    fs.Write(buf, 0, n);
+                    readSoFar += n;
+                    if (total > 0)
+                    {
+                        otaDownloadPercent = Math.Max(1, Math.Min(99, (int)((readSoFar * 100L) / total)));
+                    }
+                }
+                otaDownloadPercent = 100;
+            }
+        }
+
+        private static void DownloadFileSimple(string url, string destPath)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.UserAgent = "MochiNotch-Windows-OTA/" + AppVersionString;
+            req.AllowAutoRedirect = true;
+            req.Timeout = 20000;
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (Stream netStream = resp.GetResponseStream())
+            using (FileStream fs = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                netStream.CopyTo(fs);
+            }
+        }
+
         protected override void Dispose(bool disposing)
         {
             scannerStopping = true;
@@ -4678,12 +5434,46 @@ namespace MochiNotch
     internal static class Program
     {
         [STAThread]
-        private static void Main()
+        private static void Main(string[] args)
         {
+            bool isOtaRelaunch = false;
+            if (args != null)
+            {
+                for (int i = 0; i < args.Length; i++)
+                {
+                    if (string.Equals(args[i], "--ota-relaunch", StringComparison.OrdinalIgnoreCase))
+                        isOtaRelaunch = true;
+                }
+            }
+
+            // Clean up any leftover .old backup binary from a previous in-place OTA update
+            try
+            {
+                string oldFile = Application.ExecutablePath + ".old";
+                if (File.Exists(oldFile))
+                    File.Delete(oldFile);
+            }
+            catch
+            {
+            }
+
             bool createdNew;
             using (Mutex mutex = new Mutex(true, "Local\\MochiNotchCuteWindowsWidget", out createdNew))
             {
-                if (!createdNew)
+                bool acquired = createdNew;
+                if (!acquired && isOtaRelaunch)
+                {
+                    try
+                    {
+                        acquired = mutex.WaitOne(5000);
+                    }
+                    catch (AbandonedMutexException)
+                    {
+                        acquired = true;
+                    }
+                }
+
+                if (!acquired)
                 {
                     return;
                 }
@@ -4691,7 +5481,7 @@ namespace MochiNotch
                 NativeMethods.SetProcessDPIAware();
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new MochiNotchForm());
+                Application.Run(new MochiNotchForm(isOtaRelaunch));
             }
         }
     }
