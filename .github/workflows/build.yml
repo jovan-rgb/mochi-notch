@@ -3,7 +3,11 @@ name: Build MochiNotch EXE
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -21,5 +25,13 @@ jobs:
         with:
           name: MochiNotch-Windows-EXE
           path: |
+            MochiNotchSetup.exe
+            MochiNotch.exe
+
+      - name: Publish GitHub Release (on version tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
             MochiNotchSetup.exe
             MochiNotch.exe
