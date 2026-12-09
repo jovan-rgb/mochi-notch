@@ -21,7 +21,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.6.1.0")]
+[assembly: AssemblyVersion("1.7.0.0")]
 
 namespace MochiNotch
 {
@@ -574,7 +574,7 @@ namespace MochiNotch
         private const string SettingsRegKey = @"Software\MochiNotch";
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.6.1";
+        public const string AppVersionString = "1.7.0";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";

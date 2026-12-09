@@ -1,15 +1,22 @@
-# 🐾 MochiNotch - Cute Dynamic Island / Notch untuk Windows
+# 🐾 MochiNotch - Cute Dynamic Island / Notch untuk Windows & macOS
 
 [![Support on Trakteer](https://img.shields.io/badge/%E2%9D%A4%EF%B8%8F_Support_di_Trakteer-Trakteer.id-be1e2d?style=for-the-badge)](https://trakteer.id/jovan-jennifer-lohri)
 
-Widget **Notch / Dynamic Island** bergaya imut (Kawaii) untuk Windows 10 & Windows 11, lengkap dengan **Installer resmi (`MochiNotchSetup.exe`)** yang terdaftar di Windows **Programs and Features**, **Lirik Lagu Sinkron Real-Time (`♫ Lirik`)**, **OTA Auto-Updater dari GitHub Releases**, **Deteksi Drag & Drop File maupun Folder Otomatis**, dan **Multi-Language (ID / EN / JA / KO)**.
+Widget **Notch / Dynamic Island** bergaya imut (Kawaii) untuk **Windows 10 / 11** dan **macOS 12+ (Apple Silicon M1–M4 & Intel Universal)**, lengkap dengan **Installer resmi (`MochiNotchSetup.exe` & `MochiNotch-macOS.dmg`)**, **Lirik Lagu Sinkron Real-Time (`♫ Lirik` — Global, J-Pop & K-Pop)**, **OTA Auto-Updater otomatis di Windows & macOS**, **Deteksi Drag & Drop File/Folder**, dan **Multi-Language (ID / EN / JA / KO)**.
 
-## 📦 Instalasi (`MochiNotchSetup.exe`)
+## 📦 Instalasi (Windows & macOS)
+
+### 🪟 Windows 10 & Windows 11
 - Jalankan **`MochiNotchSetup.exe`** untuk memasang atau memperbarui MochiNotch ke Windows:
   - Terdaftar resmi di **Control Panel -> Programs and Features** & **Settings -> Installed Apps** (lengkap dengan tombol **Uninstall** 1 klik).
-  - Pilihan bahasa langsung saat instalasi (**Bahasa Indonesia, English, 日本語, 한국어**).
-  - Opsi pembuatan *Shortcut* di **Start Menu** & **Desktop**, serta **Auto-Start** saat Windows menyala.
+  - Pilihan bahasa langsung saat instalasi (**Bahasa Indonesia, English, 日本語, 한국어**), *Shortcut* **Start Menu** & **Desktop**, serta **Auto-Start**.
 - Tersedia juga versi *portable* **`MochiNotch.exe`** jika ingin langsung dijalankan tanpa instalasi.
+
+### 🍎 macOS (Apple Silicon `arm64` & Intel `x86_64` Universal)
+- Buka **`MochiNotch-macOS.dmg`** lalu tarik **`MochiNotch.app`** ke folder **`Applications`** (atau ekstrak langsung dari **`MochiNotch-macOS.zip`**).
+  - Jika muncul peringatan Gatekeeper saat pertama kali dibuka, klik kanan **`MochiNotch.app` -> Open** (atau jalankan `xattr -cr /Applications/MochiNotch.app`).
+  - Otomatis menyatu rapi dengan **Notch kamera fisik MacBook Air/Pro** maupun layar eksternal / iMac tanpa notch!
+  - Mendukung **OTA Auto-Update** langsung dari dalam aplikasi (`MochiNotch-macOS.zip`) setiap ada rilis baru di GitHub!
 
 ## ✨ Fitur Utama
 - **Animasi Pegas Halus (60 FPS)** & transparansi per-piksel (`UpdateLayeredWindow`) — area di luar notch 100% tembus klik!

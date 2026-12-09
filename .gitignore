@@ -2,5 +2,9 @@
 *.user
 MochiNotch.exe
 MochiNotchSetup.exe
+MochiNotch-macOS.dmg
+MochiNotch-macOS.zip
+*.app/
+build_macos_tmp/
 Thumbs.db
 .DS_Store
