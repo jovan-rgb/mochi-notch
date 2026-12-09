@@ -21,7 +21,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Now Playing, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.5.2.0")]
+[assembly: AssemblyVersion("1.5.3.0")]
 
 namespace MochiNotch
 {
@@ -31,7 +31,9 @@ namespace MochiNotch
         public const int WS_EX_TOPMOST = 0x00000008;
         public const int WS_EX_TOOLWINDOW = 0x00000080;
         public const int WS_EX_TRANSPARENT = 0x00000020;
+        public const int GWL_STYLE = -16;
         public const int GWL_EXSTYLE = -20;
+        public const int WS_CAPTION = 0x00C00000;
         public const int DWMWA_CLOAKED = 14;
         public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
@@ -170,6 +172,9 @@ namespace MochiNotch
 
         [DllImport("user32.dll")]
         public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsZoomed(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -489,9 +494,11 @@ namespace MochiNotch
         // Browser Tab Auto-Hide state
         // Modes: 0 = Auto (Touch or >=5 tabs), 1 = >=3 tabs, 2 = >=5 tabs, 3 = >=8 tabs, 4 = Touch Notch Only, -1 = Off
         private volatile int browserHideMode = 0;
+        private volatile bool autoHideOnFullscreen = false;
         private volatile bool detectedBrowserAutoHide = false;
         private volatile int detectedBrowserTabCount = 0;
         private volatile int monTopScreen = 0;
+        private Rectangle currentMonBounds = Rectangle.Empty;
         private volatile int notchScreenCenterX = 0;
         private volatile int notchCompactLeft = 0;
         private volatile int notchCompactRight = 0;
@@ -546,7 +553,7 @@ namespace MochiNotch
         private const string SettingsRegKey = @"Software\MochiNotch";
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.5.2";
+        public const string AppVersionString = "1.5.3";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -922,6 +929,7 @@ namespace MochiNotch
             if (targetLeft > maxLeft) targetLeft = maxLeft;
 
             Bounds = new Rectangle(targetLeft, bounds.Top, canvasW, canvasH);
+            currentMonBounds = bounds;
             monTopScreen = bounds.Top;
             notchScreenCenterX = targetLeft + canvasW / 2;
             notchCompactLeft = notchScreenCenterX - PxI(124);
@@ -956,6 +964,10 @@ namespace MochiNotch
                         object hideVal = key.GetValue("AutoHideMode");
                         if (hideVal != null)
                             browserHideMode = Math.Max(-1, Math.Min(4, Convert.ToInt32(hideVal)));
+
+                        object fsHideVal = key.GetValue("AutoHideFullscreen");
+                        if (fsHideVal != null)
+                            autoHideOnFullscreen = (Convert.ToInt32(fsHideVal) != 0);
 
                         object offVal = key.GetValue("HorizontalOffset");
                         if (offVal != null)
@@ -1008,6 +1020,7 @@ namespace MochiNotch
                         key.SetValue("Theme", themeIndex, RegistryValueKind.DWord);
                         key.SetValue("Mascot", mascotIndex, RegistryValueKind.DWord);
                         key.SetValue("AutoHideMode", browserHideMode, RegistryValueKind.DWord);
+                        key.SetValue("AutoHideFullscreen", autoHideOnFullscreen ? 1 : 0, RegistryValueKind.DWord);
                         key.SetValue("HorizontalOffset", horizontalOffset, RegistryValueKind.DWord);
                         key.SetValue("ScreenIndex", screenIndex, RegistryValueKind.DWord);
                         key.SetValue("AffectionLevel", affectionLevel, RegistryValueKind.DWord);
@@ -1177,6 +1190,21 @@ namespace MochiNotch
                 modeItems.Add(mItem);
                 browserMenu.DropDownItems.Add(mItem);
             }
+            browserMenu.DropDownItems.Add(new ToolStripSeparator());
+            ToolStripMenuItem fsHideItem = new ToolStripMenuItem(L(
+                "Sembunyikan Juga Saat Fullscreen (Game / Film)",
+                "Also Auto-Hide in Fullscreen (Games / Movies)",
+                "フルスクリーン時も自動ミニ化 (ゲーム / 映画)",
+                "전체 화면에서도 자동 숨김 (게임 / 영화)"));
+            fsHideItem.Checked = autoHideOnFullscreen;
+            fsHideItem.Click += (s, e) =>
+            {
+                autoHideOnFullscreen = !autoHideOnFullscreen;
+                fsHideItem.Checked = autoHideOnFullscreen;
+                if (!autoHideOnFullscreen) detectedBrowserAutoHide = false;
+                SaveUserSettings();
+            };
+            browserMenu.DropDownItems.Add(fsHideItem);
             menu.Items.Add(browserMenu);
 
             ToolStripMenuItem posMenu = new ToolStripMenuItem(L(
@@ -4372,7 +4400,8 @@ namespace MochiNotch
                 try
                 {
                     int mode = browserHideMode;
-                    if (mode < 0 || isHiddenToTray)
+                    bool fsHide = autoHideOnFullscreen;
+                    if ((mode < 0 && !fsHide) || isHiddenToTray)
                     {
                         detectedBrowserAutoHide = false;
                         detectedBrowserTabCount = 0;
@@ -4383,6 +4412,7 @@ namespace MochiNotch
                     IntPtr selfHwnd = cachedSelfHwnd;
                     int centerX = notchScreenCenterX;
                     int topY = monTopScreen;
+                    Rectangle monBounds = currentMonBounds;
                     int leftEdge = notchCompactLeft - PxI(38);  // +38px left buffer for '+' New Tab button!
                     int rightEdge = notchCompactRight + PxI(24);
 
@@ -4393,22 +4423,32 @@ namespace MochiNotch
 
                     if (topAppHwnd != IntPtr.Zero)
                     {
-                        bool overlapsNotch = false;
-                        bool anyTabBounds = false;
-                        InspectWindowTopTabs(topAppHwnd, topWinRect, topY, leftEdge, rightEdge,
-                            out tabCount, out overlapsNotch, out anyTabBounds);
-                        detectedBrowserTabCount = tabCount;
+                        // Fullscreen games & fullscreen video players (YouTube/Netflix/VLC/DirectX/Borderless games) have NO top tab strip!
+                        // Never mistake game/movie frames or hidden background tabs for crowding tabs!
+                        if (IsWindowTrueFullscreen(topAppHwnd, topWinRect, monBounds))
+                        {
+                            detectedBrowserTabCount = 0;
+                            shouldHideNow = fsHide;
+                        }
+                        else if (mode >= 0)
+                        {
+                            bool overlapsNotch = false;
+                            bool anyTabBounds = false;
+                            InspectWindowTopTabs(topAppHwnd, topWinRect, topY, leftEdge, rightEdge,
+                                out tabCount, out overlapsNotch, out anyTabBounds);
+                            detectedBrowserTabCount = tabCount;
 
-                        if (mode == 0) // Smart Auto: tabs reach notch OR >= 5 tabs
-                            shouldHideNow = overlapsNotch || (tabCount >= 5);
-                        else if (mode == 1) // Sensitive: >= 3 tabs
-                            shouldHideNow = overlapsNotch || (tabCount >= 3);
-                        else if (mode == 2) // Medium: >= 5 tabs
-                            shouldHideNow = overlapsNotch || (tabCount >= 5);
-                        else if (mode == 3) // Many: >= 8 tabs
-                            shouldHideNow = overlapsNotch || (tabCount >= 8);
-                        else if (mode == 4) // Only when tabs physically reach notch
-                            shouldHideNow = overlapsNotch || (!anyTabBounds && tabCount >= 6);
+                            if (mode == 0) // Smart Auto: tabs reach notch OR >= 5 tabs
+                                shouldHideNow = overlapsNotch || (tabCount >= 5);
+                            else if (mode == 1) // Sensitive: >= 3 tabs
+                                shouldHideNow = overlapsNotch || (tabCount >= 3);
+                            else if (mode == 2) // Medium: >= 5 tabs
+                                shouldHideNow = overlapsNotch || (tabCount >= 5);
+                            else if (mode == 3) // Many: >= 8 tabs
+                                shouldHideNow = overlapsNotch || (tabCount >= 8);
+                            else if (mode == 4) // Only when tabs physically reach notch
+                                shouldHideNow = overlapsNotch || (!anyTabBounds && tabCount >= 6);
+                        }
                     }
                     else
                     {
@@ -4440,6 +4480,30 @@ namespace MochiNotch
 
                 Thread.Sleep(420);
             }
+        }
+
+        private static bool IsWindowTrueFullscreen(IntPtr hWnd, NativeMethods.RECT wr, Rectangle monBounds)
+        {
+            if (hWnd == IntPtr.Zero || monBounds.Width <= 0 || monBounds.Height <= 0)
+                return false;
+
+            // Must cover all 4 edges of the full monitor (not stopping above a visible taskbar)
+            if (wr.Left > monBounds.Left || wr.Top > monBounds.Top ||
+                wr.Right < monBounds.Right || wr.Bottom < monBounds.Bottom)
+                return false;
+
+            // Standard maximized desktop windows on Windows 10/11 have IsZoomed == true AND ~7-8px invisible DWM resize overhang
+            bool zoomed = NativeMethods.IsZoomed(hWnd);
+            bool hasDwmMaximizedOverhang = (wr.Top <= monBounds.Top - 4) && (wr.Left <= monBounds.Left - 4);
+            if (zoomed && hasDwmMaximizedOverhang)
+                return false;
+
+            int style = NativeMethods.GetWindowLong(hWnd, NativeMethods.GWL_STYLE);
+            bool hasCaption = (style & NativeMethods.WS_CAPTION) == NativeMethods.WS_CAPTION;
+            if (!zoomed || !hasCaption)
+                return true;
+
+            return false;
         }
 
         private IntPtr FindFrontmostTopWindow(IntPtr selfHwnd, int probeX, int monTop, out NativeMethods.RECT foundRect)
@@ -4578,17 +4642,6 @@ namespace MochiNotch
                 {
                 }
             }
-
-            // Pass 3: Two-Zone Visual Titlebar Tab-Strip Fallback (for custom Direct2D/OpenGL/non-UIA tabbed apps)
-            if (tabCount == 0 && !isExpanded && (winRect.Right - winRect.Left) > PxI(560))
-            {
-                if (DetectVisualTopTabsUniversal(winRect, monTop))
-                {
-                    overlapsNotch = true;
-                    anyTabBounds = true;
-                    tabCount = 6;
-                }
-            }
         }
 
         private void InspectAutomationRootForTopTabs(
@@ -4652,15 +4705,16 @@ namespace MochiNotch
                             }
                             else if (ct == ControlType.TabItem)
                             {
-                                if (!hasRect || (r.Top <= maxTabTop && r.Height <= maxTabHeight))
+                                bool isOffscreen = false;
+                                try { isOffscreen = child.Current.IsOffscreen; } catch { }
+                                if (!isOffscreen && hasRect &&
+                                    r.Width >= Px(18) && r.Height >= Px(12) && r.Height <= maxTabHeight &&
+                                    r.Top >= (monTop - Px(10)) && r.Top <= maxTabTop && r.Bottom >= (monTop + Px(12)))
                                 {
                                     tabCount++;
-                                    if (hasRect)
-                                    {
-                                        anyTabBounds = true;
-                                        if (r.Right >= overlapLeft && r.Left <= overlapRight)
-                                            overlapsNotch = true;
-                                    }
+                                    anyTabBounds = true;
+                                    if (r.Right >= overlapLeft && r.Left <= overlapRight)
+                                        overlapsNotch = true;
                                 }
                             }
                             else if (!hasRect || r.Top <= maxContainerTop)
@@ -4691,6 +4745,7 @@ namespace MochiNotch
             int overlapLeft, int overlapRight,
             ref int tabCount, ref bool overlapsNotch, ref bool anyTabBounds)
         {
+            int monTop = monTopScreen;
             TreeWalker walker = TreeWalker.ControlViewWalker;
             Queue<AutomationElement> q = new Queue<AutomationElement>();
             q.Enqueue(stripEl);
@@ -4715,15 +4770,16 @@ namespace MochiNotch
 
                         if (ct == ControlType.TabItem)
                         {
-                            if (!hasRect || (r.Top <= maxTabTop && r.Height <= maxTabHeight))
+                            bool isOffscreen = false;
+                            try { isOffscreen = ch.Current.IsOffscreen; } catch { }
+                            if (!isOffscreen && hasRect &&
+                                r.Width >= Px(18) && r.Height >= Px(12) && r.Height <= maxTabHeight &&
+                                r.Top >= (monTop - Px(10)) && r.Top <= maxTabTop && r.Bottom >= (monTop + Px(12)))
                             {
                                 tabCount++;
-                                if (hasRect)
-                                {
-                                    anyTabBounds = true;
-                                    if (r.Right >= overlapLeft && r.Left <= overlapRight)
-                                        overlapsNotch = true;
-                                }
+                                anyTabBounds = true;
+                                if (r.Right >= overlapLeft && r.Left <= overlapRight)
+                                    overlapsNotch = true;
                             }
                         }
                         else if (ct != ControlType.Document && ct != ControlType.Button)
@@ -4737,62 +4793,6 @@ namespace MochiNotch
 
                     try { ch = walker.GetNextSibling(ch); } catch { break; }
                 }
-            }
-        }
-
-        private bool DetectVisualTopTabsUniversal(NativeMethods.RECT winRect, int monTop)
-        {
-            try
-            {
-                int sampleW = PxI(68);
-                int sampleH = Math.Max(6, PxI(8));
-                int sampleY = Math.Max(monTop + PxI(13), winRect.Top + PxI(13));
-
-                // Zone 1: Left-middle tab strip (ensures continuous tab strip from left, ignoring centered single window titles!)
-                int zone1X = winRect.Left + PxI(240);
-                // Zone 2: Just to the left of the compact notch (detects when tabs actually reach near the notch!)
-                int zone2X = notchCompactLeft - PxI(92);
-
-                if (zone2X <= zone1X + sampleW + PxI(10) || zone2X + sampleW > notchCompactLeft - PxI(16))
-                    return false;
-
-                int edges1 = CountHorizontalSharpEdges(zone1X, sampleY, sampleW, sampleH);
-                if (edges1 < 10) return false;
-
-                int edges2 = CountHorizontalSharpEdges(zone2X, sampleY, sampleW, sampleH);
-                return edges2 >= 10;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        private static int CountHorizontalSharpEdges(int x, int y, int w, int h)
-        {
-            using (Bitmap snap = new Bitmap(w, h, PixelFormat.Format32bppRgb))
-            {
-                using (Graphics sg = Graphics.FromImage(snap))
-                {
-                    sg.CopyFromScreen(x, y, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
-                }
-
-                int sharpEdges = 0;
-                int[] rows = { 1, h / 2, h - 2 };
-                for (int rIdx = 0; rIdx < rows.Length; rIdx++)
-                {
-                    int ry = Math.Max(0, Math.Min(h - 1, rows[rIdx]));
-                    Color prev = snap.GetPixel(0, ry);
-                    for (int rx = 2; rx < w; rx += 2)
-                    {
-                        Color cur = snap.GetPixel(rx, ry);
-                        int diff = Math.Abs(cur.R - prev.R) + Math.Abs(cur.G - prev.G) + Math.Abs(cur.B - prev.B);
-                        if (diff > 48)
-                            sharpEdges++;
-                        prev = cur;
-                    }
-                }
-                return sharpEdges;
             }
         }
 
