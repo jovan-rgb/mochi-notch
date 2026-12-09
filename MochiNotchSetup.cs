@@ -14,7 +14,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch Setup Installer")]
 [assembly: AssemblyDescription("Installer & Uninstaller for MochiNotch Cute Windows Notch")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyVersion("1.5.1.0")]
 
 namespace MochiNotchSetup
 {
@@ -22,7 +22,7 @@ namespace MochiNotchSetup
     {
         public const string AppId = "MochiNotch";
         public const string AppDisplayName = "MochiNotch - Cute Windows Notch";
-        public const string AppVersion = "1.5.0";
+        public const string AppVersion = "1.5.1";
         public const string AppPublisher = "MochiNotch";
         public const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MochiNotch";
         public const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";

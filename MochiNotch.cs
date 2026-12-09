@@ -21,7 +21,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Now Playing, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyVersion("1.5.1.0")]
 
 namespace MochiNotch
 {
@@ -470,6 +470,8 @@ namespace MochiNotch
 
         // Global file/folder drag proximity detector (wakes & expands notch when dragging files/folders toward notch area)
         private bool wasGlobalLeftMouseDown = false;
+        private bool mouseDownInsideNotch = false;
+        private bool globalDragStartedInsideNotch = false;
         private Point globalMouseDownScreenPt = Point.Empty;
         private float externalDragWakeHoldTimer = 0f;
         private bool autoExpandedByDragApproach = false;
@@ -480,7 +482,7 @@ namespace MochiNotch
         private const string SettingsRegKey = @"Software\MochiNotch";
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.5.0";
+        public const string AppVersionString = "1.5.1";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -1544,6 +1546,7 @@ namespace MochiNotch
                     "This file/folder is already in your temporary shelf~ ♪",
                     "このアイテムはもうポケットに入っているよ~ ♪",
                     "이 항목은 이미 임시 보관함에 있어요~ ♪"));
+            try { Activate(); } catch { }
         }
 
         protected override void OnDragEnter(DragEventArgs drgevent)
@@ -1686,6 +1689,15 @@ namespace MochiNotch
         {
             base.OnMouseDown(e);
             idleSeconds = 0f;
+            mouseDownInsideNotch = true;
+            globalDragStartedInsideNotch = true;
+
+            if (autoExpandedByDragApproach || isDragOverShelf)
+            {
+                autoExpandedByDragApproach = false;
+                isDragOverShelf = false;
+                ClearIncomingDropPreview();
+            }
 
             if (e.Button == MouseButtons.Right)
             {
@@ -1711,22 +1723,35 @@ namespace MochiNotch
                 return;
             }
 
-            // Handle expanded hit zones
-            if (hoveredZoneId != null)
+            // Re-evaluate hit zone directly at click coordinates so tab & button clicks never miss even right after an OLE drop!
+            string clickedZoneId = null;
+            for (int i = hitZones.Count - 1; i >= 0; i--)
             {
-                if (hoveredZoneId == "shelf_drag_all" || hoveredZoneId.StartsWith("shelf_item_"))
+                if (hitZones[i].Rect.Contains(e.X, e.Y))
                 {
-                    pendingDragZoneId = hoveredZoneId;
+                    clickedZoneId = hitZones[i].Id;
+                    break;
+                }
+            }
+            hoveredZoneId = clickedZoneId;
+
+            // Handle expanded hit zones
+            if (clickedZoneId != null)
+            {
+                if (clickedZoneId == "shelf_drag_all" || clickedZoneId.StartsWith("shelf_item_"))
+                {
+                    pendingDragZoneId = clickedZoneId;
                     pendingDragStartPt = e.Location;
                     return;
                 }
-                HandleZoneClick(hoveredZoneId);
+                HandleZoneClick(clickedZoneId);
             }
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            mouseDownInsideNotch = false;
             isDraggingNotch = false;
 
             if (pendingDragZoneId != null && e.Button == MouseButtons.Left)
@@ -1803,15 +1828,27 @@ namespace MochiNotch
                     isExpanded = false;
                     break;
                 case "tab_0":
+                    autoExpandedByDragApproach = false;
+                    isDragOverShelf = false;
+                    ClearIncomingDropPreview();
                     activeTab = 0;
                     break;
                 case "tab_1":
+                    autoExpandedByDragApproach = false;
+                    isDragOverShelf = false;
+                    ClearIncomingDropPreview();
                     activeTab = 1;
                     break;
                 case "tab_2":
+                    autoExpandedByDragApproach = false;
+                    isDragOverShelf = false;
+                    ClearIncomingDropPreview();
                     activeTab = 2;
                     break;
                 case "tab_3":
+                    autoExpandedByDragApproach = false;
+                    isDragOverShelf = false;
+                    ClearIncomingDropPreview();
                     activeTab = 3;
                     SampleSystemStats();
                     break;
@@ -2235,25 +2272,44 @@ namespace MochiNotch
             {
                 globalMouseDownScreenPt = screenMouse;
                 prePreviewQueriedThisDrag = false;
+                IntPtr fgNow = NativeMethods.GetForegroundWindow();
+                globalDragStartedInsideNotch = mouseDownInsideNotch || insideBounds ||
+                                               (cachedSelfHwnd != IntPtr.Zero && fgNow == cachedSelfHwnd);
+            }
+            if (mouseDownInsideNotch)
+            {
+                globalDragStartedInsideNotch = true;
             }
             wasGlobalLeftMouseDown = anyDragButtonDown;
 
-            if (anyDragButtonDown && !isDraggingNotch && !isPerformingFileDragOut)
+            if (anyDragButtonDown && !globalDragStartedInsideNotch && !mouseDownInsideNotch && !isDraggingNotch && !isPerformingFileDragOut)
             {
+                int dragDx = screenMouse.X - globalMouseDownScreenPt.X;
+                int dragDy = screenMouse.Y - globalMouseDownScreenPt.Y;
+                bool movedEnoughForDrag = (dragDx * dragDx + dragDy * dragDy) >= (PxI(20) * PxI(20));
+
                 // Detect Windows Shell drag image ("SysDragImage" exists whenever dragging files/folders in Explorer/Desktop!)
                 IntPtr sysDragHwnd = NativeMethods.FindWindow("SysDragImage", null);
                 bool shellFileDragActive = (sysDragHwnd != IntPtr.Zero && NativeMethods.IsWindowVisible(sysDragHwnd));
-                bool upwardMouseDrag = (globalMouseDownScreenPt.Y > monTopScreen + PxI(68));
 
-                int approachHalfW = PxI(246);
-                int approachMaxY = monTopScreen + PxI((shellFileDragActive || isExpanded || autoExpandedByDragApproach) ? 242 : 112);
-
-                bool inNotchApproachZone =
-                    Math.Abs(screenMouse.X - notchScreenCenterX) <= approachHalfW &&
+                bool shellDragInApproachZone =
+                    shellFileDragActive &&
+                    movedEnoughForDrag &&
+                    Math.Abs(screenMouse.X - notchScreenCenterX) <= PxI(246) &&
                     screenMouse.Y >= monTopScreen - PxI(4) &&
-                    screenMouse.Y <= approachMaxY;
+                    screenMouse.Y <= monTopScreen + PxI(238);
 
-                if ((shellFileDragActive || upwardMouseDrag) && inNotchApproachZone)
+                // Fallback when SysDragImage is disabled/absent: only wake collapsed notch when dragging upward >=32px right to the top bezel notch!
+                bool upwardDragToCollapsedNotch =
+                    !isExpanded &&
+                    movedEnoughForDrag &&
+                    (globalMouseDownScreenPt.Y > monTopScreen + PxI(72)) &&
+                    ((globalMouseDownScreenPt.Y - screenMouse.Y) >= PxI(32)) &&
+                    Math.Abs(screenMouse.X - notchScreenCenterX) <= PxI(168) &&
+                    screenMouse.Y >= monTopScreen - PxI(4) &&
+                    screenMouse.Y <= monTopScreen + PxI(58);
+
+                if (shellDragInApproachZone || upwardDragToCollapsedNotch)
                 {
                     externalDragWakeHoldTimer = 0.50f;
                     isBrowserPeekAwake = true;
@@ -2293,10 +2349,17 @@ namespace MochiNotch
             }
             else if (!anyDragButtonDown)
             {
+                mouseDownInsideNotch = false;
+                globalDragStartedInsideNotch = false;
                 prePreviewQueriedThisDrag = false;
+                if (isDragOverShelf)
+                {
+                    isDragOverShelf = false;
+                    ClearIncomingDropPreview();
+                }
                 if (externalDragWakeHoldTimer > 0f)
                     externalDragWakeHoldTimer = Math.Max(0f, externalDragWakeHoldTimer - dt * 2f);
-                if (autoExpandedByDragApproach && !isDragOverShelf)
+                if (autoExpandedByDragApproach)
                 {
                     autoExpandedByDragApproach = false;
                     ClearIncomingDropPreview();
