@@ -1,5 +1,7 @@
 # 🐾 MochiNotch - Cute Dynamic Island / Notch untuk Windows
 
+[![Support on Trakteer](https://img.shields.io/badge/%E2%9D%A4%EF%B8%8F_Support_di_Trakteer-Trakteer.id-be1e2d?style=for-the-badge)](https://trakteer.id/jovan-jennifer-lohri)
+
 Widget **Notch / Dynamic Island** bergaya imut (Kawaii) untuk Windows 10 & Windows 11, lengkap dengan **Installer resmi (`MochiNotchSetup.exe`)** yang terdaftar di Windows **Programs and Features**, **Lirik Lagu Sinkron Real-Time (`♫ Lirik`)**, **OTA Auto-Updater dari GitHub Releases**, **Deteksi Drag & Drop File maupun Folder Otomatis**, dan **Multi-Language (ID / EN / JA / KO)**.
 
 ## 📦 Instalasi (`MochiNotchSetup.exe`)
@@ -27,3 +29,9 @@ Widget **Notch / Dynamic Island** bergaya imut (Kawaii) untuk Windows 10 & Windo
 - **🌐 Universal Smart Auto-Hide Tab (Semua Aplikasi)**:
   - Mendeteksi otomatis barisan tab atas di **semua aplikasi** (*Browser, Windows 11 File Explorer, Windows Terminal, Notepad, IDE, dll.*), melipat menjadi *Mini-Peek Handle (`5px`)* agar tab tengah bebas diklik namun notch tetap bisa dibuka kapan saja.
 - **4 Karakter Peliharaan Lucu** (*Mochi Cat, Sakura Bunny, Boba Bear, Matcha Frog*), **4 Tema Warna Kawaii**, **🍅 Fokus Timer (Pomodoro)**, dan **💻 Status CPU / RAM / Baterai**.
+
+## 💖 Dukung Pengembangan (Support via Trakteer)
+Suka pakai **MochiNotch**? Kamu bisa mendukung pengembangan fitur-fitur lucu berikutnya lewat **Trakteer** di sini yaa~ Terima kasih banyak! `(^ω^) ♥`
+
+- 🍓 **Trakteer**: [https://trakteer.id/jovan-jennifer-lohri](https://trakteer.id/jovan-jennifer-lohri)
+
