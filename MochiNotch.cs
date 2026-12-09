@@ -6,6 +6,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -13,11 +14,12 @@ using System.Text;
 using System.Threading;
 using System.Windows.Automation;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
-[assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet & File Shelf Widget for Windows")]
+[assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Now Playing & File Shelf Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.3.1.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
 
 namespace MochiNotch
 {
@@ -175,6 +177,12 @@ namespace MochiNotch
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        public static extern int GetWindowTextLength(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
@@ -341,6 +349,29 @@ namespace MochiNotch
         }
     }
 
+    internal static class Loc
+    {
+        public static readonly string[] LangCodes = { "ID", "EN", "JA", "KO" };
+        public static readonly string[] LangNames =
+        {
+            "Bahasa Indonesia (ID)",
+            "English (EN)",
+            "日本語 (JA)",
+            "한국어 (KO)"
+        };
+
+        public static string Pick(int lang, string id, string en, string ja, string ko)
+        {
+            switch (lang)
+            {
+                case 1: return en;
+                case 2: return ja;
+                case 3: return ko;
+                default: return id;
+            }
+        }
+    }
+
     public sealed class MochiNotchForm : Form
     {
         // UI Scale
@@ -400,14 +431,37 @@ namespace MochiNotch
         // Tabs: 0 = Musik & Mood, 1 = Drop File Sementara, 2 = Fokus Timer, 3 = Sistem PC
         private int activeTab = 0;
 
-        // Temporary File Drop Shelf ("Kantong File Sementara")
+        // Temporary File Drop Shelf ("Kantong File Sementara") + Live Incoming Drop Preview
         private readonly List<DroppedFileItem> droppedFiles = new List<DroppedFileItem>();
+        private readonly List<DroppedFileItem> incomingPreviewItems = new List<DroppedFileItem>();
+        private int incomingTotalCount = 0;
+        private string incomingTotalSizeText = "";
         private int shelfScrollRow = 0;
         private bool isDragOverShelf = false;
         private bool isPerformingFileDragOut = false;
         private bool isShowingFileDialog = false;
         private string pendingDragZoneId = null;
         private Point pendingDragStartPt = Point.Empty;
+
+        // Global upward file-drag wake detector (wakes notch when dragging files upward from Explorer/Desktop)
+        private bool wasGlobalLeftMouseDown = false;
+        private Point globalMouseDownScreenPt = Point.Empty;
+        private float externalDragWakeHoldTimer = 0f;
+
+        // Multi-language (0 = ID, 1 = EN, 2 = JA, 3 = KO)
+        private int langIndex = 0;
+        private const string SettingsRegKey = @"Software\MochiNotch";
+
+        // Live Now-Playing Media Detection (SMTC WinRT + Win32 Window Title Fallback)
+        private volatile string nowPlayingTitle = "";
+        private volatile string nowPlayingArtist = "";
+        private volatile bool nowPlayingActive = false;
+        private string lastAnnouncedTrack = "";
+        private Thread mediaScannerThread;
+        private object smtcSessionManager = null;
+        private Type smtcManagerType = null;
+        private Type winRtAsyncInfoType = null;
+        private bool smtcInitTried = false;
 
         // Cute Pet animation states
         private float animTime = 0f;
@@ -456,20 +510,58 @@ namespace MochiNotch
         // Timers & Tray
         private readonly System.Windows.Forms.Timer frameTimer;
         private readonly NotifyIcon trayIcon;
-        private readonly ContextMenuStrip contextMenu;
+        private ContextMenuStrip contextMenu;
         private Icon appIcon;
 
-        private readonly string[] cuteQuotes = new string[]
+        private string GetRandomCuteQuote()
         {
-            "Semangat kerjanya hari ini yaa! (^ω^) ♥",
-            "Jangan lupa minum air putih dulu~ ♪",
-            "Istirahatin mata sebentar yuk! (^o^)",
-            "Kamu hebat banget hari ini! ♥",
-            "Elus kepala aku kalau lagi pusing~ (>ω<)",
-            "Tarik napas pelan... hembuskan~ ♪",
-            "Mau cemilan stroberi atau mochi? ♥",
-            "Pelan-pelan aja, pasti beres kok! ♫"
-        };
+            string[] idQ =
+            {
+                "Semangat kerjanya hari ini yaa! (^ω^) ♥",
+                "Jangan lupa minum air putih dulu~ ♪",
+                "Istirahatin mata sebentar yuk! (^o^)",
+                "Kamu hebat banget hari ini! ♥",
+                "Elus kepala aku kalau lagi pusing~ (>ω<)",
+                "Tarik napas pelan... hembuskan~ ♪",
+                "Mau kasih aku stroberi atau mochi? ♥",
+                "Pelan-pelan aja, pasti beres kok! ♫"
+            };
+            string[] enQ =
+            {
+                "You're doing amazing today! (^ω^) ♥",
+                "Don't forget to drink some water~ ♪",
+                "Rest your eyes for a moment! (^o^)",
+                "So proud of your hard work today! ♥",
+                "Pet my head whenever you feel stressed~ (>ω<)",
+                "Take a deep breath... and relax~ ♪",
+                "Got a strawberry or mochi snack for me? ♥",
+                "One step at a time, you've got this! ♫"
+            };
+            string[] jaQ =
+            {
+                "今日もお仕事がんばってね！ (^ω^) ♥",
+                "お水を飲むのも忘れないでね~ ♪",
+                "少し目を休めてリラックスしよう！ (^o^)",
+                "今日もとってもえらいね！ ♥",
+                "疲れたら頭をなでてね~ (>ω<)",
+                "深呼吸して…ゆっくりいこう~ ♪",
+                "いちごかお餅のおやつちょうだい？ ♥",
+                "焦らずマイペースで大丈夫だよ！ ♫"
+            };
+            string[] koQ =
+            {
+                "오늘도 화이팅이에요! (^ω^) ♥",
+                "물 한 잔 마시는 거 잊지 마세요~ ♪",
+                "잠깐 눈도 쉬어 주세요! (^o^)",
+                "오늘 정말 멋지게 잘하고 있어요! ♥",
+                "힘들 땐 내 머리를 쓰다듬어 주세요~ (>ω<)",
+                "깊게 숨을 들이쉬고... 후~ ♪",
+                "딸기나 모찌 간식 줄래요? ♥",
+                "천천히 하나씩 하면 다 잘 될 거예요! ♫"
+            };
+            string[] pool = (langIndex == 1) ? enQ : (langIndex == 2) ? jaQ : (langIndex == 3) ? koQ : idQ;
+            return pool[rng.Next(pool.Length)];
+        }
 
         public MochiNotchForm()
         {
@@ -549,16 +641,14 @@ namespace MochiNotch
             StartPosition = FormStartPosition.Manual;
             Text = "MochiNotch";
 
+            LoadUserSettings();
             LoadCustomIcon();
             PositionOnScreen();
 
-            contextMenu = BuildContextMenu();
-
             trayIcon = new NotifyIcon();
             trayIcon.Icon = appIcon ?? SystemIcons.Application;
-            trayIcon.Text = "MochiNotch - Notch Lucu Windows";
             trayIcon.Visible = true;
-            trayIcon.ContextMenuStrip = contextMenu;
+            RebuildContextMenu();
             trayIcon.MouseClick += (s, e) =>
             {
                 if (e.Button == MouseButtons.Left)
@@ -576,6 +666,7 @@ namespace MochiNotch
             SampleSystemStats();
             UpdateTimeGreeting();
             StartBrowserTabScanner();
+            StartMediaSessionScanner();
 
             frameTimer = new System.Windows.Forms.Timer();
             frameTimer.Interval = 16; // ~60 FPS smooth spring & eye tracking
@@ -632,11 +723,140 @@ namespace MochiNotch
             notchCompactRight = notchScreenCenterX + PxI(124);
         }
 
+        private string L(string id, string en, string ja, string ko)
+        {
+            return Loc.Pick(langIndex, id, en, ja, ko);
+        }
+
+        private void LoadUserSettings()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(SettingsRegKey, false))
+                {
+                    if (key != null)
+                    {
+                        object langVal = key.GetValue("Language");
+                        if (langVal != null)
+                            langIndex = Math.Max(0, Math.Min(3, Convert.ToInt32(langVal)));
+
+                        object themeVal = key.GetValue("Theme");
+                        if (themeVal != null)
+                            themeIndex = Math.Max(0, Math.Min(themes.Length - 1, Convert.ToInt32(themeVal)));
+
+                        object mascotVal = key.GetValue("Mascot");
+                        if (mascotVal != null)
+                            mascotIndex = Math.Max(0, Math.Min(3, Convert.ToInt32(mascotVal)));
+
+                        object hideVal = key.GetValue("AutoHideMode");
+                        if (hideVal != null)
+                            browserHideMode = Math.Max(-1, Math.Min(4, Convert.ToInt32(hideVal)));
+
+                        object offVal = key.GetValue("HorizontalOffset");
+                        if (offVal != null)
+                            horizontalOffset = Convert.ToInt32(offVal);
+
+                        object scrVal = key.GetValue("ScreenIndex");
+                        if (scrVal != null)
+                            screenIndex = Math.Max(0, Convert.ToInt32(scrVal));
+
+                        object lvlVal = key.GetValue("AffectionLevel");
+                        if (lvlVal != null)
+                            affectionLevel = Math.Max(1, Math.Min(99, Convert.ToInt32(lvlVal)));
+
+                        object ptsVal = key.GetValue("AffectionPoints");
+                        if (ptsVal != null)
+                            affectionPoints = Math.Max(0, Math.Min(99, Convert.ToInt32(ptsVal)));
+                        return;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            // First-run smart language detection (defaults to ID for ID/MS or UTC+7/+8/+9 Asia-Indonesia, JA for ja, KO for ko)
+            try
+            {
+                string iso = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.ToLowerInvariant();
+                string reg = RegionInfo.CurrentRegion.TwoLetterISORegionName.ToUpperInvariant();
+                if (iso == "ja" || reg == "JP") langIndex = 2;
+                else if (iso == "ko" || reg == "KR") langIndex = 3;
+                else if (iso == "id" || iso == "ms" || reg == "ID") langIndex = 0;
+                else langIndex = 0;
+            }
+            catch
+            {
+                langIndex = 0;
+            }
+        }
+
+        private void SaveUserSettings()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(SettingsRegKey))
+                {
+                    if (key != null)
+                    {
+                        key.SetValue("Language", langIndex, RegistryValueKind.DWord);
+                        key.SetValue("Theme", themeIndex, RegistryValueKind.DWord);
+                        key.SetValue("Mascot", mascotIndex, RegistryValueKind.DWord);
+                        key.SetValue("AutoHideMode", browserHideMode, RegistryValueKind.DWord);
+                        key.SetValue("HorizontalOffset", horizontalOffset, RegistryValueKind.DWord);
+                        key.SetValue("ScreenIndex", screenIndex, RegistryValueKind.DWord);
+                        key.SetValue("AffectionLevel", affectionLevel, RegistryValueKind.DWord);
+                        key.SetValue("AffectionPoints", affectionPoints, RegistryValueKind.DWord);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void SwitchLanguage(int newLang)
+        {
+            langIndex = ((newLang % 4) + 4) % 4;
+            SaveUserSettings();
+            RebuildContextMenu();
+            SpawnSparkles(6);
+            TriggerPetBounce(0.28f);
+            SetSpeech(L(
+                "Bahasa diganti ke Bahasa Indonesia~ (^ω^) ♥",
+                "Language switched to English~ (^ω^) ♥",
+                "日本語に切り替えたよ~ (^ω^) ♥",
+                "한국어로 변경했어요~ (^ω^) ♥"));
+        }
+
+        private void RebuildContextMenu()
+        {
+            ContextMenuStrip oldMenu = contextMenu;
+            contextMenu = BuildContextMenu();
+            if (trayIcon != null)
+            {
+                trayIcon.ContextMenuStrip = contextMenu;
+                trayIcon.Text = L(
+                    "MochiNotch - Notch Lucu Windows",
+                    "MochiNotch - Cute Windows Notch",
+                    "MochiNotch - かわいいWindowsノッチ",
+                    "MochiNotch - 귀여운 Windows 노치");
+            }
+            if (oldMenu != null)
+            {
+                oldMenu.Dispose();
+            }
+        }
+
         private ContextMenuStrip BuildContextMenu()
         {
             ContextMenuStrip menu = new ContextMenuStrip();
 
-            ToolStripMenuItem itemToggle = new ToolStripMenuItem("♥ Buka / Kecilkan Notch");
+            ToolStripMenuItem itemToggle = new ToolStripMenuItem(L(
+                "♥ Buka / Kecilkan Notch",
+                "♥ Open / Collapse Notch",
+                "♥ ノッチを開く / 閉じる",
+                "♥ 노치 열기 / 접기"));
             itemToggle.Click += (s, e) =>
             {
                 isHiddenToTray = false;
@@ -646,7 +866,12 @@ namespace MochiNotch
             };
             menu.Items.Add(itemToggle);
 
-            ToolStripMenuItem itemPin = new ToolStripMenuItem("• Selalu Buka (Pin)");
+            ToolStripMenuItem itemPin = new ToolStripMenuItem(L(
+                "• Selalu Buka (Pin)",
+                "• Keep Expanded (Pin)",
+                "• 常に開く (ピン留め)",
+                "• 항상 열기 (고정)"));
+            itemPin.Checked = isPinned;
             itemPin.Click += (s, e) =>
             {
                 isPinned = !isPinned;
@@ -657,36 +882,77 @@ namespace MochiNotch
 
             menu.Items.Add(new ToolStripSeparator());
 
-            ToolStripMenuItem petMenu = new ToolStripMenuItem("♥ Ganti Karakter Lucu");
-            string[] petLabels = { "Kucing Mochi (^ω^)", "Kelinci Sakura (•ω•)", "Beruang Boba (ᵔᴥᵔ)", "Kodok Matcha (^o^)" };
+            ToolStripMenuItem langMenu = new ToolStripMenuItem(L(
+                "• Bahasa / Language",
+                "• Language / Bahasa",
+                "• 言語 / Language",
+                "• 언어 / Language"));
+            for (int i = 0; i < Loc.LangNames.Length; i++)
+            {
+                int lIdx = i;
+                ToolStripMenuItem lSub = new ToolStripMenuItem(Loc.LangNames[i]);
+                lSub.Checked = (langIndex == lIdx);
+                lSub.Click += (s, e) => SwitchLanguage(lIdx);
+                langMenu.DropDownItems.Add(lSub);
+            }
+            menu.Items.Add(langMenu);
+
+            ToolStripMenuItem petMenu = new ToolStripMenuItem(L(
+                "♥ Ganti Karakter Lucu",
+                "♥ Switch Cute Pet",
+                "♥ キャラクター変更",
+                "♥ 귀여운 캐릭터 변경"));
+            string[] petLabels =
+            {
+                L("Kucing Mochi (^ω^)", "Mochi Cat (^ω^)", "もちネコ (^ω^)", "모찌 고양이 (^ω^)"),
+                L("Kelinci Sakura (•ω•)", "Sakura Bunny (•ω•)", "さくらウサギ (•ω•)", "사쿠라 토끼 (•ω•)"),
+                L("Beruang Boba (ᵔᴥᵔ)", "Boba Bear (ᵔᴥᵔ)", "ボバクマ (ᵔᴥᵔ)", "보바 곰돌이 (ᵔᴥᵔ)"),
+                L("Kodok Matcha (^o^)", "Matcha Frog (^o^)", "抹茶カエル (^o^)", "말차 개구리 (^o^)")
+            };
             for (int i = 0; i < petLabels.Length; i++)
             {
                 int idx = i;
                 ToolStripMenuItem sub = new ToolStripMenuItem(petLabels[i]);
+                sub.Checked = (mascotIndex == idx);
                 sub.Click += (s, e) => SwitchMascot(idx);
                 petMenu.DropDownItems.Add(sub);
             }
             menu.Items.Add(petMenu);
 
-            ToolStripMenuItem themeMenu = new ToolStripMenuItem("♪ Ganti Tema Warna");
+            ToolStripMenuItem themeMenu = new ToolStripMenuItem(L(
+                "♪ Ganti Tema Warna",
+                "♪ Switch Color Theme",
+                "♪ テーマカラー変更",
+                "♪ 테마 색상 변경"));
             for (int i = 0; i < themes.Length; i++)
             {
                 int idx = i;
                 ToolStripMenuItem sub = new ToolStripMenuItem(themes[i].Name);
-                sub.Click += (s, e) => { themeIndex = idx; SpawnSparkles(6); };
+                sub.Checked = (themeIndex == idx);
+                sub.Click += (s, e) =>
+                {
+                    themeIndex = idx;
+                    SaveUserSettings();
+                    RebuildContextMenu();
+                    SpawnSparkles(6);
+                };
                 themeMenu.DropDownItems.Add(sub);
             }
             menu.Items.Add(themeMenu);
 
-            ToolStripMenuItem browserMenu = new ToolStripMenuItem("• Auto-Hide Saat Banyak Tab (Semua Aplikasi)");
+            ToolStripMenuItem browserMenu = new ToolStripMenuItem(L(
+                "• Auto-Hide Saat Banyak Tab (Semua Aplikasi)",
+                "• Auto-Hide on Many Tabs (All Apps)",
+                "• タブが多い時に自動ミニ化 (全アプリ)",
+                "• 탭이 많을 때 자동 숨김 (모든 앱)"));
             string[] modeNames =
             {
-                "Otomatis (Tab Menyentuh Notch / >= 5 Tab)",
-                "Sensitif (Mulai >= 3 Tab)",
-                "Sedang (Mulai >= 5 Tab)",
-                "Banyak (Mulai >= 8 Tab)",
-                "Hanya Saat Tab Menyentuh Area Notch",
-                "Matikan Auto-Hide Tab"
+                L("Otomatis (Tab Menyentuh Notch / >= 5 Tab)", "Smart Auto (Tabs Reach Notch / >= 5 Tabs)", "自動 (ノッチ付近 / 5タブ以上)", "자동 (노치 근처 / 5탭 이상)"),
+                L("Sensitif (Mulai >= 3 Tab)", "Sensitive (>= 3 Tabs)", "敏感 (3タブ以上)", "민감 (3탭 이상)"),
+                L("Sedang (Mulai >= 5 Tab)", "Medium (>= 5 Tabs)", "標準 (5タブ以上)", "보통 (5탭 이상)"),
+                L("Banyak (Mulai >= 8 Tab)", "Relaxed (>= 8 Tabs)", "多め (8タブ以上)", "여유 (8탭 이상)"),
+                L("Hanya Saat Tab Menyentuh Area Notch", "Only When Tabs Touch Notch", "タブがノッチに触れた時のみ", "탭이 노치에 닿을 때만"),
+                L("Matikan Auto-Hide Tab", "Disable Tab Auto-Hide", "自動ミニ化をオフ", "탭 자동 숨김 끄기")
             };
             int[] modeValues = { 0, 1, 2, 3, 4, -1 };
             List<ToolStripMenuItem> modeItems = new List<ToolStripMenuItem>();
@@ -699,6 +965,7 @@ namespace MochiNotch
                 {
                     browserHideMode = mVal;
                     if (mVal == -1) detectedBrowserAutoHide = false;
+                    SaveUserSettings();
                     foreach (ToolStripMenuItem it in modeItems) it.Checked = false;
                     mItem.Checked = true;
                 };
@@ -707,21 +974,38 @@ namespace MochiNotch
             }
             menu.Items.Add(browserMenu);
 
-            ToolStripMenuItem posMenu = new ToolStripMenuItem("• Posisi & Layar");
-            ToolStripMenuItem resetPos = new ToolStripMenuItem("Reset ke Tengah Atas");
-            resetPos.Click += (s, e) => { horizontalOffset = 0; PositionOnScreen(); };
+            ToolStripMenuItem posMenu = new ToolStripMenuItem(L(
+                "• Posisi & Layar",
+                "• Position & Monitor",
+                "• 位置とモニター",
+                "• 위치 및 모니터"));
+            ToolStripMenuItem resetPos = new ToolStripMenuItem(L(
+                "Reset ke Tengah Atas",
+                "Reset to Top Center",
+                "上部中央にリセット",
+                "상단 중앙으로 초기화"));
+            resetPos.Click += (s, e) => { horizontalOffset = 0; PositionOnScreen(); SaveUserSettings(); };
             posMenu.DropDownItems.Add(resetPos);
 
-            ToolStripMenuItem nextMon = new ToolStripMenuItem("Pindah ke Monitor Berikutnya");
+            ToolStripMenuItem nextMon = new ToolStripMenuItem(L(
+                "Pindah ke Monitor Berikutnya",
+                "Move to Next Monitor",
+                "次のモニターへ移動",
+                "다음 모니터로 이동"));
             nextMon.Click += (s, e) =>
             {
                 screenIndex = (screenIndex + 1) % Screen.AllScreens.Length;
                 PositionOnScreen();
+                SaveUserSettings();
             };
             posMenu.DropDownItems.Add(nextMon);
             menu.Items.Add(posMenu);
 
-            ToolStripMenuItem hideItem = new ToolStripMenuItem("• Sembunyikan ke Tray (Klik Icon Tray utk Muncul)");
+            ToolStripMenuItem hideItem = new ToolStripMenuItem(L(
+                "• Sembunyikan ke Tray (Klik Icon Tray utk Muncul)",
+                "• Hide to System Tray (Click Tray Icon to Show)",
+                "• トレイに隠す (トレイアイコンで表示)",
+                "• 트레이로 숨기기 (트레이 아이콘 클릭 시 표시)"));
             hideItem.Click += (s, e) =>
             {
                 isHiddenToTray = !isHiddenToTray;
@@ -731,9 +1015,14 @@ namespace MochiNotch
 
             menu.Items.Add(new ToolStripSeparator());
 
-            ToolStripMenuItem exitItem = new ToolStripMenuItem("× Keluar (Exit)");
+            ToolStripMenuItem exitItem = new ToolStripMenuItem(L(
+                "× Keluar (Exit)",
+                "× Quit (Exit)",
+                "× 終了 (Exit)",
+                "× 종료 (Exit)"));
             exitItem.Click += (s, e) =>
             {
+                SaveUserSettings();
                 trayIcon.Visible = false;
                 Application.Exit();
             };
@@ -746,29 +1035,51 @@ namespace MochiNotch
         {
             int hr = DateTime.Now.Hour;
             if (hr >= 23 || hr < 4)
-                speechText = "Udah larut malam nih, jangan begadang terus yaa~ ♪";
+                speechText = L(
+                    "Udah larut malam nih, jangan begadang terus yaa~ ♪",
+                    "It's late at night~ don't stay up too late! ♪",
+                    "もう夜遅いよ〜夜更かししすぎないでね♪",
+                    "밤이 늦었어요~ 너무 늦게까지 무리하지 마세요♪");
             else if (hr < 11)
-                speechText = "Selamat pagi! Semangat mulai harinya yaa~ (^ω^) ♥";
+                speechText = L(
+                    "Selamat pagi! Semangat mulai harinya yaa~ (^ω^) ♥",
+                    "Good morning! Have a wonderful day~ (^ω^) ♥",
+                    "おはよう！今日も元気にがんばろうね~ (^ω^) ♥",
+                    "좋은 아침이에요! 오늘도 힘차게 시작해요~ (^ω^) ♥");
             else if (hr < 15)
-                speechText = "Selamat siang! Jangan lupa makan siang & minum~ ♥";
+                speechText = L(
+                    "Selamat siang! Jangan lupa makan siang & minum~ ♥",
+                    "Good afternoon! Don't forget lunch & water~ ♥",
+                    "こんにちは！お昼ごはんと水分補給を忘れずにね~ ♥",
+                    "좋은 오후예요! 점심과 물 마시는 거 잊지 마세요~ ♥");
             else if (hr < 19)
-                speechText = "Sore yang manis! Tetap semangat yaa~ (^o^) ♪";
+                speechText = L(
+                    "Sore yang manis! Tetap semangat yaa~ (^o^) ♪",
+                    "Lovely afternoon! Keep up the great spirit~ (^o^) ♪",
+                    "いい夕方だね！あと少しがんばろう~ (^o^) ♪",
+                    "기분 좋은 저녁이에요! 조금만 더 힘내요~ (^o^) ♪");
             else
-                speechText = "Selamat malam! Santai sejenak sambil denger musik yuk~ ♫";
+                speechText = L(
+                    "Selamat malam! Santai sejenak sambil denger musik yuk~ ♫",
+                    "Good evening! Let's chill with some nice music~ ♫",
+                    "こんばんは！音楽を聴きながらゆっくりしよう~ ♫",
+                    "좋은 밤이에요! 음악 들으며 편안하게 쉬어요~ ♫");
         }
 
         private void SwitchMascot(int newIndex)
         {
             mascotIndex = ((newIndex % 4) + 4) % 4;
+            SaveUserSettings();
+            RebuildContextMenu();
             TriggerPetBounce(0.38f);
             happyTimer = 1.4f;
             SpawnHearts(6);
             string[] hellos =
             {
-                "Meow~ Aku Mochi siap nemenin kamu! (^ω^) ♥",
-                "Pyon~ Kelinci Sakura hadir membawa hoki! ♥",
-                "Rawr lembut~ Boba Bear siap jagain layar! (^o^)",
-                "Kero kero~ Matcha Frog bikin adem hatimu! ♪"
+                L("Meow~ Aku Mochi siap nemenin kamu! (^ω^) ♥", "Meow~ I'm Mochi, ready to keep you company! (^ω^) ♥", "にゃー♪ もちネコがそばにいるよ！ (^ω^) ♥", "야옹~ 모찌 고양이가 함께할게요! (^ω^) ♥"),
+                L("Pyon~ Kelinci Sakura hadir membawa hoki! ♥", "Pyon~ Sakura Bunny brings you good luck! ♥", "ぴょん♪ さくらウサギが幸運を届けるよ！ ♥", "깡총~ 사쿠라 토끼가 행운을 가져왔어요! ♥"),
+                L("Rawr lembut~ Boba Bear siap jagain layar! (^o^)", "Cozy rawr~ Boba Bear is guarding your screen! (^o^)", "がおー♪ ボバクマが画面を見守るよ！ (^o^)", "어흥~ 보바 곰돌이가 화면을 지켜줄게요! (^o^)"),
+                L("Kero kero~ Matcha Frog bikin adem hatimu! ♪", "Ribbit~ Matcha Frog brings calm vibes! ♪", "ケロケロ♪ 抹茶カエルでほっと一息！ ♪", "개굴개굴~ 말차 개구리와 힐링해요! ♪")
             };
             SetSpeech(hellos[mascotIndex]);
         }
@@ -794,17 +1105,23 @@ namespace MochiNotch
             {
                 affectionPoints -= 100;
                 affectionLevel = Math.Min(99, affectionLevel + 1);
-                SetSpeech("Yeay!! Level sayang naik jadi Lv." + affectionLevel + "! Sayang kamu! ♥♥");
+                SaveUserSettings();
+                SetSpeech(L(
+                    "Yeay!! Level sayang naik jadi Lv." + affectionLevel + "! Sayang kamu! ♥♥",
+                    "Yay!! Love level up to Lv." + affectionLevel + "! Love you! ♥♥",
+                    "やったー！仲良し度が Lv." + affectionLevel + " に上がったよ！大好き！ ♥♥",
+                    "야호!! 호감도가 Lv." + affectionLevel + " 로 올랐어요! 사랑해요! ♥♥"));
                 SpawnHearts(12);
             }
             else
             {
+                SaveUserSettings();
                 string[] purrs =
                 {
-                    "Hehe geli tau dielus-elus~ (>ω<) ♥",
-                    "Nyaa~ tangan kamu hangat banget! ♥",
-                    "Senangnya diperhatiin~ semangat terus ya! (^ω^)",
-                    "Elus lagi dong hehe~ (^o^) ♥"
+                    L("Hehe geli tau dielus-elus~ (>ω<) ♥", "Hehe that tickles when you pet me~ (>ω<) ♥", "えへへ、なでられるとくすぐったいよ~ (>ω<) ♥", "헤헤 쓰다듬어 주니까 간지러워요~ (>ω<) ♥"),
+                    L("Nyaa~ tangan kamu hangat banget! ♥", "Nyaa~ your hand feels so warm! ♥", "にゃー♪ あなたの手とっても温かいね！ ♥", "야옹~ 손이 정말 따뜻해요! ♥"),
+                    L("Senangnya diperhatiin~ semangat terus ya! (^ω^)", "So happy you noticed me~ keep going! (^ω^)", "かまってもらえて嬉しいな~ がんばってね！ (^ω^)", "관심 가져줘서 행복해요~ 화이팅! (^ω^)"),
+                    L("Elus lagi dong hehe~ (^o^) ♥", "Pet me some more hehe~ (^o^) ♥", "もっとなでて〜えへへ (^o^) ♥", "더 쓰다듬어 주세요 헤헤~ (^o^) ♥")
                 };
                 SetSpeech(purrs[rng.Next(purrs.Length)]);
                 SpawnHearts(7);
@@ -823,9 +1140,10 @@ namespace MochiNotch
                 affectionPoints -= 100;
                 affectionLevel = Math.Min(99, affectionLevel + 1);
             }
+            SaveUserSettings();
             SetSpeech(foodType == 0
-                ? "Nyam nyam! Stroberinya manis segar banget~ ♥"
-                : "Mochi dango kenyal kesukaanku! Makasih yaa~ (>ω<) ♥");
+                ? L("Nyam nyam! Stroberinya manis segar banget~ ♥", "Yum yum! Sweet & fresh strawberry~ ♥", "もぐもぐ！甘くて新鮮ないちごだね~ ♥", "냠냠! 새콤달콤 신선한 딸기예요~ ♥")
+                : L("Mochi dango kenyal kesukaanku! Makasih yaa~ (>ω<) ♥", "Chewy mochi dango is my favorite! Thank you~ (>ω<) ♥", "もちもち団子だいすき！ありがとう~ (>ω<) ♥", "쫀득쫀득 모찌 당고 내 최애예요! 고마워요~ (>ω<) ♥"));
             SpawnHearts(8);
         }
 
@@ -882,6 +1200,136 @@ namespace MochiNotch
             }
         }
 
+        private void ClearIncomingDropPreview()
+        {
+            for (int i = 0; i < incomingPreviewItems.Count; i++)
+            {
+                incomingPreviewItems[i].Dispose();
+            }
+            incomingPreviewItems.Clear();
+            incomingTotalCount = 0;
+            incomingTotalSizeText = "";
+        }
+
+        private void PopulateIncomingDropPreview(string[] paths)
+        {
+            ClearIncomingDropPreview();
+            if (paths == null || paths.Length == 0) return;
+
+            long totalBytes = 0;
+            int folderCount = 0;
+            string firstName = "";
+
+            for (int i = 0; i < paths.Length; i++)
+            {
+                string raw = paths[i];
+                if (string.IsNullOrEmpty(raw)) continue;
+
+                bool isDir = Directory.Exists(raw);
+                bool isFile = !isDir && File.Exists(raw);
+                if (!isDir && !isFile) continue;
+
+                incomingTotalCount++;
+                string name = Path.GetFileName(raw.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (string.IsNullOrEmpty(name)) name = raw;
+                if (string.IsNullOrEmpty(firstName)) firstName = name;
+
+                string itemInfo = L("Folder", "Folder", "フォルダ", "폴더");
+                Bitmap icoBmp = null;
+
+                if (isDir)
+                {
+                    folderCount++;
+                }
+                else
+                {
+                    string ext = Path.GetExtension(raw);
+                    if (!string.IsNullOrEmpty(ext))
+                        ext = ext.TrimStart('.').ToUpperInvariant();
+
+                    try
+                    {
+                        long len = new FileInfo(raw).Length;
+                        totalBytes += len;
+                        string sz = FormatByteSize(len);
+                        itemInfo = string.IsNullOrEmpty(ext) ? sz : (ext + " • " + sz);
+                    }
+                    catch
+                    {
+                        itemInfo = string.IsNullOrEmpty(ext) ? "File" : ext;
+                    }
+
+                    if (incomingPreviewItems.Count < 4)
+                    {
+                        try
+                        {
+                            using (Icon assoc = Icon.ExtractAssociatedIcon(raw))
+                            {
+                                if (assoc != null)
+                                {
+                                    icoBmp = new Bitmap(24, 24, PixelFormat.Format32bppArgb);
+                                    using (Graphics ig = Graphics.FromImage(icoBmp))
+                                    {
+                                        ig.Clear(Color.Transparent);
+                                        ig.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                                        ig.DrawIcon(assoc, new Rectangle(0, 0, 24, 24));
+                                    }
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            if (icoBmp != null) { icoBmp.Dispose(); icoBmp = null; }
+                        }
+                    }
+                }
+
+                if (incomingPreviewItems.Count < 4)
+                {
+                    incomingPreviewItems.Add(new DroppedFileItem
+                    {
+                        FilePath = raw,
+                        DisplayName = name,
+                        SizeText = itemInfo,
+                        IsDirectory = isDir,
+                        CachedIcon = icoBmp
+                    });
+                }
+            }
+
+            if (totalBytes > 0)
+                incomingTotalSizeText = FormatByteSize(totalBytes);
+            else if (folderCount > 0)
+                incomingTotalSizeText = folderCount + " " + L("Folder", "Folder", "フォルダ", "폴더");
+
+            if (incomingTotalCount == 1)
+            {
+                string szPart = string.IsNullOrEmpty(incomingTotalSizeText) ? "" : (" (" + incomingTotalSizeText + ")");
+                SetSpeech(L(
+                    "Terdeteksi: \"" + firstName + "\"" + szPart + " — Lepas buat simpan! ♥",
+                    "Detected: \"" + firstName + "\"" + szPart + " — Drop to save! ♥",
+                    "検出: 「" + firstName + "」" + szPart + " — 離して保存！ ♥",
+                    "감지됨: \"" + firstName + "\"" + szPart + " — 놓아서 저장! ♥"));
+            }
+            else if (incomingTotalCount > 1)
+            {
+                int extra = incomingTotalCount - 1;
+                SetSpeech(L(
+                    "Terdeteksi " + incomingTotalCount + " item (\"" + firstName + "\" +" + extra + ") — Lepas di sini! ♥",
+                    "Detected " + incomingTotalCount + " items (\"" + firstName + "\" +" + extra + ") — Drop here! ♥",
+                    incomingTotalCount + "個を検出 (「" + firstName + "」他" + extra + "件) — ここにドロップ！ ♥",
+                    incomingTotalCount + "개 항목 감지 (\"" + firstName + "\" 외 " + extra + "개) — 여기에 드롭! ♥"));
+            }
+        }
+
+        private static string FormatByteSize(long len)
+        {
+            if (len < 1024) return len + " B";
+            if (len < 1024 * 1024) return string.Format("{0:0.0} KB", len / 1024.0);
+            if (len < 1024L * 1024L * 1024L) return string.Format("{0:0.0} MB", len / (1024.0 * 1024.0));
+            return string.Format("{0:0.00} GB", len / (1024.0 * 1024.0 * 1024.0));
+        }
+
         protected override void OnDragEnter(DragEventArgs drgevent)
         {
             base.OnDragEnter(drgevent);
@@ -895,7 +1343,21 @@ namespace MochiNotch
                     isExpanded = true;
                     activeTab = 1;
                     TriggerPetBounce(0.28f);
-                    SetSpeech("Sini lepas filenya, aku simpenin sementara~ (^ω^) ♥");
+
+                    string[] previewPaths = null;
+                    try { previewPaths = drgevent.Data.GetData(DataFormats.FileDrop) as string[]; } catch { }
+                    if (previewPaths != null && previewPaths.Length > 0)
+                    {
+                        PopulateIncomingDropPreview(previewPaths);
+                    }
+                    else
+                    {
+                        SetSpeech(L(
+                            "Sini lepas filenya, aku simpenin sementara~ (^ω^) ♥",
+                            "Drop your files here, I'll hold them for you~ (^ω^) ♥",
+                            "ここにファイルをドロップしてね、一時保管するよ~ (^ω^) ♥",
+                            "여기에 파일을 놓으면 임시로 보관해 줄게요~ (^ω^) ♥"));
+                    }
                 }
             }
             else
@@ -910,6 +1372,12 @@ namespace MochiNotch
             if (drgevent.Data != null && drgevent.Data.GetDataPresent(DataFormats.FileDrop))
             {
                 drgevent.Effect = DragDropEffects.Copy;
+                if (!isPerformingFileDragOut && !isDragOverShelf)
+                {
+                    isDragOverShelf = true;
+                    isExpanded = true;
+                    activeTab = 1;
+                }
             }
             else
             {
@@ -921,12 +1389,14 @@ namespace MochiNotch
         {
             base.OnDragLeave(e);
             isDragOverShelf = false;
+            ClearIncomingDropPreview();
         }
 
         protected override void OnDragDrop(DragEventArgs drgevent)
         {
             base.OnDragDrop(drgevent);
             isDragOverShelf = false;
+            ClearIncomingDropPreview();
             if (isPerformingFileDragOut) return;
 
             if (drgevent.Data != null && drgevent.Data.GetDataPresent(DataFormats.FileDrop))
@@ -941,8 +1411,14 @@ namespace MochiNotch
                     TriggerPetBounce(0.38f);
                     SpawnHearts(7);
                     SetSpeech(added > 0
-                        ? "Asyik! " + droppedFiles.Count + " file tersimpan di kantong sementara~ ♥"
-                        : "File ini sudah ada di kantong sementara yaa~ ♪");
+                        ? L("Asyik! " + droppedFiles.Count + " file tersimpan di kantong sementara~ ♥",
+                            "Yay! " + droppedFiles.Count + " files stored in temporary shelf~ ♥",
+                            "やった！ " + droppedFiles.Count + "個のファイルを一時ポケットに保存したよ~ ♥",
+                            "야호! " + droppedFiles.Count + "개 파일이 임시 보관함에 저장됐어요~ ♥")
+                        : L("File ini sudah ada di kantong sementara yaa~ ♪",
+                            "This file is already in your temporary shelf~ ♪",
+                            "このファイルはもうポケットに入っているよ~ ♪",
+                            "이 파일은 이미 임시 보관함에 있어요~ ♪"));
                 }
             }
         }
@@ -1061,7 +1537,11 @@ namespace MochiNotch
                 pendingDragZoneId = null;
                 if (clickId == "shelf_drag_all")
                 {
-                    SetSpeech("Tahan & tarik tombol 'Tarik Semua' ke aplikasi tujuan yaa~ ♥");
+                    SetSpeech(L(
+                        "Tahan & tarik tombol ini ke aplikasi tujuan yaa~ ♥",
+                        "Hold & drag this button into your target app~ ♥",
+                        "このボタンを押したまま目的のアプリへドラッグしてね~ ♥",
+                        "이 버튼을 누른 채로 원하는 앱으로 드래그하세요~ ♥"));
                 }
                 else if (clickId.StartsWith("shelf_item_"))
                 {
@@ -1087,20 +1567,32 @@ namespace MochiNotch
                     PetMascot();
                     break;
                 case "speech":
-                    SetSpeech(cuteQuotes[rng.Next(cuteQuotes.Length)]);
+                    SetSpeech(GetRandomCuteQuote());
                     TriggerPetBounce(0.20f);
+                    break;
+                case "btn_lang":
+                    SwitchLanguage(langIndex + 1);
                     break;
                 case "btn_pet_switch":
                     SwitchMascot(mascotIndex + 1);
                     break;
                 case "btn_theme":
                     themeIndex = (themeIndex + 1) % themes.Length;
-                    SetSpeech("Ganti baju tema " + themes[themeIndex].Name + "~ ♥");
+                    SaveUserSettings();
+                    RebuildContextMenu();
+                    SetSpeech(L(
+                        "Ganti baju tema " + themes[themeIndex].Name + "~ ♥",
+                        "Switched theme to " + themes[themeIndex].Name + "~ ♥",
+                        "テーマを " + themes[themeIndex].Name + " に変更したよ~ ♥",
+                        "테마를 " + themes[themeIndex].Name + "(으)로 바꿨어요~ ♥"));
                     SpawnSparkles(7);
                     break;
                 case "btn_pin":
                     isPinned = !isPinned;
-                    SetSpeech(isPinned ? "Notch dikunci tetap terbuka yaa~ ♥" : "Pin dilepas, klik luar buat nutup~ ♪");
+                    RebuildContextMenu();
+                    SetSpeech(isPinned
+                        ? L("Notch dikunci tetap terbuka yaa~ ♥", "Notch pinned open~ ♥", "ノッチを開いたまま固定したよ~ ♥", "노치를 열린 상태로 고정했어요~ ♥")
+                        : L("Pin dilepas, klik luar buat nutup~ ♪", "Unpinned! Click outside to collapse~ ♪", "ピン解除！外側クリックで閉じるよ~ ♪", "고정 해제! 바깥을 클릭하면 접혀요~ ♪"));
                     break;
                 case "btn_close":
                     isPinned = false;
@@ -1138,32 +1630,37 @@ namespace MochiNotch
                     }
                     break;
                 case "media_prev":
-                    NativeMethods.TapKey(NativeMethods.VK_MEDIA_PREV_TRACK, Handle);
-                    SetSpeech("Putar lagu sebelumnya~ ♪");
+                    if (!TryControlSmtcSession("TrySkipPreviousAsync"))
+                        NativeMethods.TapKey(NativeMethods.VK_MEDIA_PREV_TRACK, Handle);
+                    SetSpeech(L("Putar lagu sebelumnya~ ♪", "Previous track~ ♪", "前の曲へ戻るよ~ ♪", "이전 곡 재생~ ♪"));
                     break;
                 case "media_play":
-                    NativeMethods.TapKey(NativeMethods.VK_MEDIA_PLAY_PAUSE, Handle);
+                    if (!TryControlSmtcSession("TryTogglePlayPauseAsync"))
+                        NativeMethods.TapKey(NativeMethods.VK_MEDIA_PLAY_PAUSE, Handle);
                     musicDancing = true;
                     TriggerPetBounce(0.25f);
-                    SetSpeech("Asyik! Musik jalan terus~ ♫");
+                    SetSpeech(L("Asyik! Musik jalan terus~ ♫", "Yay! Let the music play~ ♫", "わーい！音楽スタート~ ♫", "신난다! 음악 재생/일시정지~ ♫"));
                     break;
                 case "media_next":
-                    NativeMethods.TapKey(NativeMethods.VK_MEDIA_NEXT_TRACK, Handle);
-                    SetSpeech("Lanjut lagu berikutnya~ ♪");
+                    if (!TryControlSmtcSession("TrySkipNextAsync"))
+                        NativeMethods.TapKey(NativeMethods.VK_MEDIA_NEXT_TRACK, Handle);
+                    SetSpeech(L("Lanjut lagu berikutnya~ ♪", "Skipping to next track~ ♪", "次の曲へスキップ~ ♪", "다음 곡으로 넘어가요~ ♪"));
                     break;
                 case "vol_down":
                     NativeMethods.TapKey(NativeMethods.VK_VOLUME_DOWN, Handle);
                     TriggerPetBounce(0.14f);
-                    SetSpeech("Volume dikecilkan~ ♪ (-)");
+                    SetSpeech(L("Volume dikecilkan~ ♪ (-)", "Volume down~ ♪ (-)", "音量を下げたよ~ ♪ (-)", "볼륨을 줄였어요~ ♪ (-)"));
                     break;
                 case "vol_up":
                     NativeMethods.TapKey(NativeMethods.VK_VOLUME_UP, Handle);
                     TriggerPetBounce(0.14f);
-                    SetSpeech("Volume dibesarkan~ ♫ (+)");
+                    SetSpeech(L("Volume dibesarkan~ ♫ (+)", "Volume up~ ♫ (+)", "音量を上げたよ~ ♫ (+)", "볼륨을 높였어요~ ♫ (+)"));
                     break;
                 case "vinyl":
                     musicDancing = !musicDancing;
-                    SetSpeech(musicDancing ? "Equalizer ikut joget lagi~ ♫" : "Mode tenang diaktifkan~ ♪");
+                    SetSpeech(musicDancing
+                        ? L("Equalizer ikut joget lagi~ ♫", "Equalizer dancing again~ ♫", "イコライザーがまた踊りだしたよ~ ♫", "이퀄라이저 댄스 시작~ ♫")
+                        : L("Mode tenang diaktifkan~ ♪", "Calm mode activated~ ♪", "静かモードにしたよ~ ♪", "차분한 모드 켜짐~ ♪"));
                     break;
                 case "snack_berry":
                     FeedMascot(0);
@@ -1176,31 +1673,31 @@ namespace MochiNotch
                     lastPomoTick = DateTime.UtcNow;
                     TriggerPetBounce(0.25f);
                     SetSpeech(pomoRunning
-                        ? "Ayo fokus bareng! Aku temenin sampai selesai~ ♥"
-                        : "Timer dijeda dulu yaa~ ♪");
+                        ? L("Ayo fokus bareng! Aku temenin sampai selesai~ ♥", "Let's focus together! I'll stay right here~ ♥", "一緒に集中しよう！最後までそばにいるよ~ ♥", "함께 집중해요! 끝날 때까지 곁에 있을게요~ ♥")
+                        : L("Timer dijeda dulu yaa~ ♪", "Timer paused for a bit~ ♪", "タイマーを一時停止したよ~ ♪", "타이머를 잠시 멈췄어요~ ♪"));
                     break;
                 case "pomo_reset":
                     pomoRunning = false;
                     pomoRemainSec = pomoTotalSec;
-                    SetSpeech("Timer di-reset! Siap mulai kapan aja~ ♥");
+                    SetSpeech(L("Timer di-reset! Siap mulai kapan aja~ ♥", "Timer reset! Ready whenever you are~ ♥", "タイマーをリセットしたよ！いつでもどうぞ~ ♥", "타이머 초기화 완료! 언제든 시작해요~ ♥"));
                     break;
                 case "pomo_25":
                     pomoRunning = false;
                     pomoTotalSec = 25 * 60;
                     pomoRemainSec = pomoTotalSec;
-                    pomoLabel = "Fokus";
+                    pomoLabel = "25m";
                     break;
                 case "pomo_5":
                     pomoRunning = false;
                     pomoTotalSec = 5 * 60;
                     pomoRemainSec = pomoTotalSec;
-                    pomoLabel = "Rehat";
+                    pomoLabel = "5m";
                     break;
                 case "pomo_15":
                     pomoRunning = false;
                     pomoTotalSec = 15 * 60;
                     pomoRemainSec = pomoTotalSec;
-                    pomoLabel = "Santai";
+                    pomoLabel = "15m";
                     break;
                 default:
                     if (id != null && id.StartsWith("shelf_rm_"))
@@ -1301,8 +1798,14 @@ namespace MochiNotch
             droppedFiles.RemoveAt(idx);
             ClampShelfScroll();
             SetSpeech(droppedFiles.Count > 0
-                ? "Sisa " + droppedFiles.Count + " file di kantong sementara~ ♪"
-                : "Kantong file sementara sudah bersih~ ♥");
+                ? L("Sisa " + droppedFiles.Count + " file di kantong sementara~ ♪",
+                    droppedFiles.Count + " files remaining in shelf~ ♪",
+                    "ポケットに残り " + droppedFiles.Count + " 個だよ~ ♪",
+                    "보관함에 " + droppedFiles.Count + "개 남았어요~ ♪")
+                : L("Kantong file sementara sudah bersih~ ♥",
+                    "Temporary file shelf is now clean~ ♥",
+                    "一時ポケットがきれいになったよ~ ♥",
+                    "임시 파일 보관함이 비워졌어요~ ♥"));
         }
 
         private void ClearShelfFiles()
@@ -1312,7 +1815,11 @@ namespace MochiNotch
             droppedFiles.Clear();
             shelfScrollRow = 0;
             TriggerPetBounce(0.20f);
-            SetSpeech("Kantong file sementara sudah dikosongkan~ ♪");
+            SetSpeech(L(
+                "Kantong file sementara sudah dikosongkan~ ♪",
+                "Temporary file shelf cleared~ ♪",
+                "一時ポケットを空にしたよ~ ♪",
+                "임시 보관함을 모두 비웠어요~ ♪"));
         }
 
         private void ClampShelfScroll()
@@ -1330,7 +1837,11 @@ namespace MochiNotch
             {
                 using (OpenFileDialog dlg = new OpenFileDialog())
                 {
-                    dlg.Title = "Pilih File untuk Disimpan Sementara di MochiNotch";
+                    dlg.Title = L(
+                        "Pilih File untuk Disimpan Sementara di MochiNotch",
+                        "Select Files to Hold Temporarily in MochiNotch",
+                        "MochiNotchに一時保管するファイルを選択",
+                        "MochiNotch에 임시 보관할 파일 선택");
                     dlg.Multiselect = true;
                     if (dlg.ShowDialog(this) == DialogResult.OK && dlg.FileNames != null && dlg.FileNames.Length > 0)
                     {
@@ -1338,7 +1849,11 @@ namespace MochiNotch
                         happyTimer = 1.4f;
                         TriggerPetBounce(0.32f);
                         SpawnHearts(6);
-                        SetSpeech("Asyik! " + droppedFiles.Count + " file siap ditarik kapan aja~ ♥");
+                        SetSpeech(L(
+                            "Asyik! " + droppedFiles.Count + " file siap ditarik kapan aja~ ♥",
+                            "Yay! " + droppedFiles.Count + " files ready to drag out anytime~ ♥",
+                            "やった！ " + droppedFiles.Count + "個のファイルをいつでも引き出せるよ~ ♥",
+                            "야호! " + droppedFiles.Count + "개 파일을 언제든 꺼내 쓸 수 있어요~ ♥"));
                     }
                 }
             }
@@ -1367,11 +1882,19 @@ namespace MochiNotch
                     Clipboard.SetFileDropList(col);
                     TriggerPetBounce(0.24f);
                     SpawnSparkles(5);
-                    SetSpeech(col.Count + " file disalin! Tinggal Ctrl+V di folder/chat~ ♥");
+                    SetSpeech(L(
+                        col.Count + " file disalin! Tinggal Ctrl+V di folder/chat~ ♥",
+                        col.Count + " files copied! Press Ctrl+V anywhere~ ♥",
+                        col.Count + "個コピーしたよ！ Ctrl+V で貼り付けてね~ ♥",
+                        col.Count + "개 파일 복사 완료! Ctrl+V로 붙여넣으세요~ ♥"));
                 }
                 catch
                 {
-                    SetSpeech("Gagal menyalin ke clipboard, coba tarik langsung yaa~");
+                    SetSpeech(L(
+                        "Gagal menyalin ke clipboard, coba tarik langsung yaa~",
+                        "Clipboard busy, try dragging the file directly~",
+                        "コピーできなかったので直接ドラッグしてね~",
+                        "클립보드 복사 실패, 직접 드래그해 주세요~"));
                 }
             }
         }
@@ -1402,7 +1925,11 @@ namespace MochiNotch
 
             if (validPaths.Count == 0)
             {
-                SetSpeech("File aslinya sudah dipindah atau tidak ditemukan~");
+                SetSpeech(L(
+                    "File aslinya sudah dipindah atau tidak ditemukan~",
+                    "Original file was moved or not found~",
+                    "元のファイルが見つからないよ~",
+                    "원본 파일을 찾을 수 없어요~"));
                 return;
             }
 
@@ -1434,7 +1961,11 @@ namespace MochiNotch
                     {
                         UseShellExecute = true
                     });
-                    SetSpeech("Membuka lokasi file di Explorer~ ♪");
+                    SetSpeech(L(
+                        "Membuka lokasi file di Explorer~ ♪",
+                        "Revealing file in Explorer~ ♪",
+                        "エクスプローラーで場所を開いたよ~ ♪",
+                        "탐색기에서 파일 위치를 열었어요~ ♪"));
                 }
             }
             catch
@@ -1460,12 +1991,57 @@ namespace MochiNotch
             const float dt = 0.016f;
             animTime += dt;
 
-            // Check cursor proximity & Mini-Peek Strip wake when browser has many tabs
+            // Check cursor proximity & upward file-drag auto-wake sensor
             Point screenMouse = Cursor.Position;
             Point clientMouse = PointToClient(screenMouse);
             bool insideBounds = IsPointInsideNotch(clientMouse.X, clientMouse.Y);
 
-            bool browserWantsMiniPeek = (browserHideMode >= 0) && detectedBrowserAutoHide && !isExpanded && !isPinned;
+            bool leftMouseDownNow = (Control.MouseButtons & MouseButtons.Left) == MouseButtons.Left;
+            if (leftMouseDownNow && !wasGlobalLeftMouseDown)
+            {
+                globalMouseDownScreenPt = screenMouse;
+            }
+            wasGlobalLeftMouseDown = leftMouseDownNow;
+
+            if (leftMouseDownNow && !isDraggingNotch && !isPerformingFileDragOut)
+            {
+                // If user started dragging from below the top bar (e.g. dragging a file from Explorer/Desktop)
+                // and brings cursor near the top-center notch zone, wake & widen the notch to catch the drop!
+                if (globalMouseDownScreenPt.Y > monTopScreen + PxI(75) &&
+                    screenMouse.Y <= monTopScreen + PxI(58) &&
+                    Math.Abs(screenMouse.X - notchScreenCenterX) <= PxI(185))
+                {
+                    externalDragWakeHoldTimer = 0.45f;
+                    isBrowserPeekAwake = true;
+                }
+            }
+            else if (!leftMouseDownNow)
+            {
+                if (externalDragWakeHoldTimer > 0f)
+                    externalDragWakeHoldTimer = Math.Max(0f, externalDragWakeHoldTimer - dt * 2f);
+            }
+
+            if (externalDragWakeHoldTimer > 0f)
+                externalDragWakeHoldTimer = Math.Max(0f, externalDragWakeHoldTimer - dt);
+
+            // Announce newly detected playing song/video title!
+            string curTrackTitle = nowPlayingTitle;
+            if (!string.IsNullOrEmpty(curTrackTitle) && curTrackTitle != lastAnnouncedTrack)
+            {
+                lastAnnouncedTrack = curTrackTitle;
+                if (nowPlayingActive)
+                    musicDancing = true;
+                TriggerPetBounce(0.18f);
+                string curArtist = nowPlayingArtist;
+                string trackDisplay = string.IsNullOrEmpty(curArtist) ? curTrackTitle : (curArtist + " - " + curTrackTitle);
+                SetSpeech(L("♪ Diputar: ", "♪ Playing: ", "♪ 再生中: ", "♪ 재생 중: ") + trackDisplay);
+            }
+            else if (string.IsNullOrEmpty(curTrackTitle))
+            {
+                lastAnnouncedTrack = "";
+            }
+
+            bool browserWantsMiniPeek = (browserHideMode >= 0) && detectedBrowserAutoHide && !isExpanded && !isPinned && (externalDragWakeHoldTimer <= 0f);
 
             if (browserWantsMiniPeek)
             {
@@ -1528,9 +2104,13 @@ namespace MochiNotch
                 {
                     wasBrowserTucked = false;
                     TriggerPetBounce(0.28f);
-                    SetSpeech("Cilukba! Area tab sudah lega, aku muncul lagi~ (^ω^) ♥");
+                    SetSpeech(L(
+                        "Cilukba! Area tab sudah lega, aku muncul lagi~ (^ω^) ♥",
+                        "Peekaboo! Tab bar is clear, I'm back~ (^ω^) ♥",
+                        "ばあ！タブがすっきりしたから戻ったよ~ (^ω^) ♥",
+                        "까꿍! 탭 공간이 여유로워져서 다시 나왔어요~ (^ω^) ♥"));
                 }
-                else if (isBrowserPeekAwake && browserWantsMiniPeek)
+                else if ((isBrowserPeekAwake && browserWantsMiniPeek) || externalDragWakeHoldTimer > 0f)
                 {
                     isHovering = true;
                 }
@@ -1659,7 +2239,11 @@ namespace MochiNotch
                         happyTimer = 3.0f;
                         TriggerPetBounce(0.5f);
                         SpawnHearts(14);
-                        SetSpeech("Yeay!! Waktu " + pomoLabel + " selesai! Istirahat dulu yaa~ (^ω^) ♥♥");
+                        SetSpeech(L(
+                            "Yeay!! Waktu " + pomoLabel + " selesai! Istirahat dulu yaa~ (^ω^) ♥♥",
+                            "Yay!! " + pomoLabel + " timer finished! Take a nice break~ (^ω^) ♥♥",
+                            "やったー！ " + pomoLabel + " タイマー終了！少し休んでね~ (^ω^) ♥♥",
+                            "야호!! " + pomoLabel + " 타이머 완료! 잠깐 푹 쉬어요~ (^ω^) ♥♥"));
                         System.Media.SystemSounds.Asterisk.Play();
                     }
                 }
@@ -1873,18 +2457,31 @@ namespace MochiNotch
 
                 if (isHovering && !isExpanded && w > Px(275))
                 {
-                    // Hover Peek extra cute badge: "Klik aku ♥"
-                    string hint = "Klik aku ♥";
-                    using (Font hf = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point))
+                    // Hover Peek badge: show Now-Playing song pill if playing, otherwise localized "Click me ♥"
+                    string npTitle = nowPlayingTitle;
+                    string hint = !string.IsNullOrEmpty(npTitle)
+                        ? ("♪ " + npTitle)
+                        : L("Klik aku ♥", "Click me ♥", "クリック ♥", "클릭해줘 ♥");
+                    using (Font hf = new Font("Segoe UI", 8.2f, FontStyle.Bold, GraphicsUnit.Point))
                     {
                         SizeF hs = g.MeasureString(hint, hf);
-                        RectangleF pill = new RectangleF(right - hs.Width - Px(24), midY - Px(11), hs.Width + Px(12), Px(22));
+                        float maxPillW = Math.Max(Px(80), right - (tx + ts.Width + Px(14)) - Px(14));
+                        float pillW = Math.Min(maxPillW, hs.Width + Px(14));
+                        RectangleF pill = new RectangleF(right - pillW - Px(14), midY - Px(11), pillW, Px(22));
                         using (GraphicsPath pp = BuildRoundRect(pill, Px(11)))
                         using (SolidBrush pb = new SolidBrush(WithAlpha(th.AccentSoft, alphaFactor)))
                         using (SolidBrush hb = new SolidBrush(WithAlpha(th.Accent, alphaFactor)))
                         {
                             g.FillPath(pb, pp);
-                            g.DrawString(hint, hf, hb, pill.X + Px(6), pill.Y + (pill.Height - hs.Height) * 0.5f);
+                            StringFormat hFmt = new StringFormat
+                            {
+                                Alignment = StringAlignment.Center,
+                                LineAlignment = StringAlignment.Center,
+                                Trimming = StringTrimming.EllipsisCharacter,
+                                FormatFlags = StringFormatFlags.NoWrap
+                            };
+                            RectangleF txtPad = new RectangleF(pill.X + Px(5), pill.Y, pill.Width - Px(10), pill.Height);
+                            g.DrawString(hint, hf, hb, txtPad, hFmt);
                         }
                     }
                 }
@@ -1910,7 +2507,7 @@ namespace MochiNotch
                 else if (droppedFiles.Count > 0)
                 {
                     // Temporary dropped files badge on compact notch!
-                    string fStr = droppedFiles.Count + " File";
+                    string fStr = droppedFiles.Count + L(" File", " Files", " 個", "개");
                     using (Font ff = new Font("Segoe UI", 8.3f, FontStyle.Bold, GraphicsUnit.Point))
                     {
                         SizeF fs = g.MeasureString(fStr, ff);
@@ -1963,29 +2560,38 @@ namespace MochiNotch
 
             DrawKawaiiMascot(g, petBox.X + petBox.Width * 0.5f, petBox.Y + petBox.Height * 0.55f, Px(22f), clientMouse, alpha);
 
-            // Top-right mini round action buttons: Pet Switch, Theme, Pin, Close (crisp vector icons!)
+            // Top-right mini round action buttons: Lang, Pet Switch, Theme, Pin, Close
             float btnSize = Px(24);
-            float btnGap = Px(5);
-            string[] topIds = { "btn_close", "btn_pin", "btn_theme", "btn_pet_switch" };
+            float btnGap = Px(4);
+            string[] topIds = { "btn_close", "btn_pin", "btn_theme", "btn_pet_switch", "btn_lang" };
             float curBtnRight = right;
             for (int i = 0; i < topIds.Length; i++)
             {
-                RectangleF br = new RectangleF(curBtnRight - btnSize, Px(12), btnSize, btnSize);
+                float bw = (topIds[i] == "btn_lang") ? Px(28) : btnSize;
+                RectangleF br = new RectangleF(curBtnRight - bw, Px(12), bw, btnSize);
                 hitZones.Add(new HitZone(topIds[i], br));
                 bool activePin = (topIds[i] == "btn_pin" && isPinned);
                 DrawTopVectorPill(g, th, br, topIds[i], hoveredZoneId == topIds[i] || activePin, alpha);
-                curBtnRight -= (btnSize + btnGap);
+                curBtnRight -= (bw + btnGap);
             }
 
-            // Pet Title + Affection Level Hearts
+            // Localized Pet Title + Affection Level Hearts
+            string[] locMascots =
+            {
+                L("Mochi Cat", "Mochi Cat", "もちネコ", "모찌 고양이"),
+                L("Sakura Bunny", "Sakura Bunny", "さくらウサギ", "사쿠라 토끼"),
+                L("Boba Bear", "Boba Bear", "ボバクマ", "보바 곰돌이"),
+                L("Matcha Frog", "Matcha Frog", "抹茶カエル", "말차 개구리")
+            };
+            string petDisplayName = locMascots[mascotIndex];
             float infoLeft = petBox.Right + Px(10);
             using (Font nameF = new Font("Segoe UI", 9.5f, FontStyle.Bold, GraphicsUnit.Point))
             using (Font lvlF = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
             using (SolidBrush nb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             using (SolidBrush ab = new SolidBrush(WithAlpha(th.Accent, alpha)))
             {
-                g.DrawString(mascotNames[mascotIndex], nameF, nb, infoLeft, Px(12));
-                SizeF ns = g.MeasureString(mascotNames[mascotIndex], nameF);
+                g.DrawString(petDisplayName, nameF, nb, infoLeft, Px(12));
+                SizeF ns = g.MeasureString(petDisplayName, nameF);
                 string lvlStr = "♥ Lv." + affectionLevel;
                 g.DrawString(lvlStr, lvlF, ab, infoLeft + ns.Width + Px(4), Px(14));
             }
@@ -2024,11 +2630,19 @@ namespace MochiNotch
                     DrawDangoVector(g, sx, sy, Px(7.5f), alpha);
             }
 
-            // --- TAB BAR (4 Cute Tabs: Musik, Drop File, Fokus, Sistem) ---
+            // --- TAB BAR (4 Cute Localized Tabs) ---
             float tabY = Px(84);
             float tabH = Px(26);
-            string fileTabTitle = droppedFiles.Count > 0 ? ("• File (" + droppedFiles.Count + ")") : "• Drop File";
-            string[] tabTitles = { "♪ Musik", fileTabTitle, "♥ Fokus", "• Sistem" };
+            string fileTabTitle = droppedFiles.Count > 0
+                ? L("• File (" + droppedFiles.Count + ")", "• Files (" + droppedFiles.Count + ")", "• ファイル(" + droppedFiles.Count + ")", "• 파일 (" + droppedFiles.Count + ")")
+                : L("• Drop File", "• File Drop", "• ファイル", "• 파일 드롭");
+            string[] tabTitles =
+            {
+                L("♪ Musik", "♪ Music", "♪ 音楽", "♪ 음악"),
+                fileTabTitle,
+                L("♥ Fokus", "♥ Focus", "♥ 集中", "♥ 집중"),
+                L("• Sistem", "• System", "• システム", "• 시스템")
+            };
             float tabGap = Px(5);
             float tabW = (innerW - tabGap * 3f) / 4f;
             for (int i = 0; i < 4; i++)
@@ -2067,12 +2681,19 @@ namespace MochiNotch
 
         private void DrawFileShelfTab(Graphics g, NotchTheme th, RectangleF area, float alpha)
         {
+            // Live Incoming Drag-and-Drop File Preview Overlay (detects & previews exact incoming files BEFORE drop!)
+            if (isDragOverShelf)
+            {
+                DrawIncomingDropPreview(g, th, area, alpha);
+                return;
+            }
+
             if (droppedFiles.Count == 0)
             {
                 // Cute Dashed Drop Zone Card
                 using (GraphicsPath bg = BuildRoundRect(area, Px(14)))
-                using (SolidBrush bb = new SolidBrush(WithAlpha(isDragOverShelf ? th.CardHover : th.CardBg, alpha)))
-                using (Pen dashPen = new Pen(WithAlpha(th.Accent, alpha * (isDragOverShelf ? 0.95f : 0.45f)), Px(isDragOverShelf ? 1.8f : 1.3f)))
+                using (SolidBrush bb = new SolidBrush(WithAlpha(th.CardBg, alpha)))
+                using (Pen dashPen = new Pen(WithAlpha(th.Accent, alpha * 0.45f), Px(1.3f)))
                 {
                     dashPen.DashStyle = DashStyle.Dash;
                     g.FillPath(bb, bg);
@@ -2083,33 +2704,41 @@ namespace MochiNotch
                 float iconCY = area.Y + area.Height * 0.5f;
                 DrawFolderVector(g, iconCX, iconCY, Px(15f), th.Accent, alpha);
 
-                using (Font titleF = new Font("Segoe UI", 9.0f, FontStyle.Bold, GraphicsUnit.Point))
-                using (Font subF = new Font("Segoe UI", 7.6f, FontStyle.Regular, GraphicsUnit.Point))
+                using (Font titleF = new Font("Segoe UI", 8.8f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font subF = new Font("Segoe UI", 7.4f, FontStyle.Regular, GraphicsUnit.Point))
                 using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
                 {
-                    string title = isDragOverShelf
-                        ? "Lepaskan File di Sini! (^ω^) ♥"
-                        : "Tarik & Lepas File Sementara ke Sini ♥";
-                    string sub = "Titip file dari Explorer, lalu tarik keluar ke Browser / Chat";
-                    g.DrawString(title, titleF, tb, area.X + Px(64), area.Y + Px(25));
-                    g.DrawString(sub, subF, sb, area.X + Px(64), area.Y + Px(49));
+                    string title = L(
+                        "Tarik & Lepas File Sementara ke Sini ♥",
+                        "Drag & Drop Temporary Files Here ♥",
+                        "一時ファイルをここにドラッグ＆ドロップ ♥",
+                        "임시 보관할 파일을 여기에 드롭하세요 ♥");
+                    string sub = L(
+                        "Titip file dari Explorer, lalu tarik keluar ke Browser / Chat",
+                        "Hold files from Explorer, then drag out to Browser / Chat",
+                        "ファイルを預けて、ブラウザやチャットへ引き出せるよ",
+                        "탐색기 파일을 맡겨두고 브라우저나 채팅으로 꺼내 쓰세요");
+                    g.DrawString(title, titleF, tb, area.X + Px(62), area.Y + Px(25));
+                    g.DrawString(sub, subF, sb, area.X + Px(62), area.Y + Px(49));
                 }
 
-                RectangleF addBtn = new RectangleF(area.Right - Px(86), area.Y + (area.Height - Px(28)) * 0.5f, Px(74), Px(28));
+                RectangleF addBtn = new RectangleF(area.Right - Px(88), area.Y + (area.Height - Px(28)) * 0.5f, Px(76), Px(28));
                 hitZones.Add(new HitZone("shelf_add", addBtn));
-                DrawActionButton(g, th, addBtn, "+ Pilih File", hoveredZoneId == "shelf_add", false, alpha, 7.8f);
+                DrawActionButton(g, th, addBtn, L("+ Pilih File", "+ Add Files", "+ ファイル", "+ 파일 추가"), hoveredZoneId == "shelf_add", false, alpha, 7.6f);
                 return;
             }
 
             // Populated Shelf Header Toolbar
             float barH = Px(22);
             DrawFolderVector(g, area.X + Px(9), area.Y + barH * 0.5f, Px(5.5f), th.Accent, alpha);
-            int totalPages = Math.Max(1, (droppedFiles.Count + 3) / 4);
-            int curPage = Math.Min(totalPages, (shelfScrollRow / 2) + 1);
-            string countInfo = droppedFiles.Count + " File Tersimpan";
+            string countInfo = L(
+                droppedFiles.Count + " File Tersimpan",
+                droppedFiles.Count + " Files Stored",
+                droppedFiles.Count + " 個を保管中",
+                droppedFiles.Count + "개 보관 중");
             if (droppedFiles.Count > 4)
-                countInfo += string.Format(" (Baris {0}/{1})", shelfScrollRow + 1, Math.Max(1, (droppedFiles.Count + 1) / 2 - 1));
+                countInfo += string.Format(" ({0}/{1})", shelfScrollRow + 1, Math.Max(1, (droppedFiles.Count + 1) / 2 - 1));
 
             using (Font cf = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
             using (SolidBrush cb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
@@ -2117,13 +2746,13 @@ namespace MochiNotch
                 g.DrawString(countInfo, cf, cb, area.X + Px(19), area.Y + Px(3));
             }
 
-            // Toolbar action buttons on top-right: [Tarik Semua] [Salin] [+] [Hapus] (plus scroll arrows if >4 files)
+            // Toolbar action buttons on top-right
             float curRight = area.Right;
             float bGap = Px(4);
 
-            RectangleF clearR = new RectangleF(curRight - Px(46), area.Y, Px(46), barH);
+            RectangleF clearR = new RectangleF(curRight - Px(48), area.Y, Px(48), barH);
             hitZones.Add(new HitZone("shelf_clear", clearR));
-            DrawActionButton(g, th, clearR, "Hapus", hoveredZoneId == "shelf_clear", false, alpha, 7.4f);
+            DrawActionButton(g, th, clearR, L("Hapus", "Clear", "クリア", "비우기"), hoveredZoneId == "shelf_clear", false, alpha, 7.3f);
             curRight = clearR.X - bGap;
 
             RectangleF addR = new RectangleF(curRight - Px(24), area.Y, Px(24), barH);
@@ -2131,14 +2760,14 @@ namespace MochiNotch
             DrawActionButton(g, th, addR, "+", hoveredZoneId == "shelf_add", false, alpha, 8.5f);
             curRight = addR.X - bGap;
 
-            RectangleF copyR = new RectangleF(curRight - Px(44), area.Y, Px(44), barH);
+            RectangleF copyR = new RectangleF(curRight - Px(46), area.Y, Px(46), barH);
             hitZones.Add(new HitZone("shelf_copy", copyR));
-            DrawActionButton(g, th, copyR, "Salin", hoveredZoneId == "shelf_copy", false, alpha, 7.4f);
+            DrawActionButton(g, th, copyR, L("Salin", "Copy", "コピー", "복사"), hoveredZoneId == "shelf_copy", false, alpha, 7.3f);
             curRight = copyR.X - bGap;
 
-            RectangleF dragAllR = new RectangleF(curRight - Px(78), area.Y, Px(78), barH);
+            RectangleF dragAllR = new RectangleF(curRight - Px(82), area.Y, Px(82), barH);
             hitZones.Add(new HitZone("shelf_drag_all", dragAllR));
-            DrawActionButton(g, th, dragAllR, "Tarik Semua", hoveredZoneId == "shelf_drag_all", true, alpha, 7.5f);
+            DrawActionButton(g, th, dragAllR, L("Tarik Semua", "Drag All", "全てドラッグ", "전체 드래그"), hoveredZoneId == "shelf_drag_all", true, alpha, 7.3f);
             curRight = dragAllR.X - bGap;
 
             if (droppedFiles.Count > 4)
@@ -2161,6 +2790,7 @@ namespace MochiNotch
             float cardH = (area.Bottom - gridTop - rowGap) * 0.5f;
 
             int startIdx = shelfScrollRow * 2;
+            string dragOutHint = L("Tarik keluar", "Drag out", "ドラッグ出力", "드래그");
             for (int slot = 0; slot < 4; slot++)
             {
                 int idx = startIdx + slot;
@@ -2223,7 +2853,7 @@ namespace MochiNotch
                         FormatFlags = StringFormatFlags.NoWrap
                     };
                     g.DrawString(item.DisplayName, nf, nb, new RectangleF(txtX, cardR.Y + Px(3.5f), txtW, Px(15)), elFmt);
-                    g.DrawString(item.SizeText + " • Tarik keluar", sf, sb, new RectangleF(txtX, cardR.Y + Px(17.5f), txtW, Px(13)), elFmt);
+                    g.DrawString(item.SizeText + " • " + dragOutHint, sf, sb, new RectangleF(txtX, cardR.Y + Px(17.5f), txtW, Px(13)), elFmt);
                 }
 
                 // Mini '×' remove button on card right
@@ -2239,6 +2869,110 @@ namespace MochiNotch
                     float d = Px(2.4f);
                     g.DrawLine(xPen, rcx - d, rcy - d, rcx + d, rcy + d);
                     g.DrawLine(xPen, rcx + d, rcy - d, rcx - d, rcy + d);
+                }
+            }
+        }
+
+        private void DrawIncomingDropPreview(Graphics g, NotchTheme th, RectangleF area, float alpha)
+        {
+            using (GraphicsPath bg = BuildRoundRect(area, Px(14)))
+            using (SolidBrush bb = new SolidBrush(WithAlpha(th.CardHover, alpha)))
+            using (Pen dashPen = new Pen(WithAlpha(th.Accent, alpha * 0.96f), Px(1.9f)))
+            {
+                dashPen.DashStyle = DashStyle.Dash;
+                g.FillPath(bb, bg);
+                g.DrawPath(dashPen, bg);
+            }
+
+            if (incomingPreviewItems.Count == 0)
+            {
+                DrawFolderVector(g, area.X + Px(36), area.Y + area.Height * 0.5f, Px(15f), th.Accent, alpha);
+                using (Font tf = new Font("Segoe UI", 9.2f, FontStyle.Bold, GraphicsUnit.Point))
+                using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+                {
+                    g.DrawString(L(
+                        "▼ Lepaskan File di Sini! (^ω^) ♥",
+                        "▼ Release Files Here to Save! (^ω^) ♥",
+                        "▼ ここで離して一時保管！ (^ω^) ♥",
+                        "▼ 여기에 놓아 파일을 보관하세요! (^ω^) ♥"),
+                        tf, tb, area.X + Px(64), area.Y + Px(36));
+                }
+                return;
+            }
+
+            string szPart = string.IsNullOrEmpty(incomingTotalSizeText) ? "" : (" (" + incomingTotalSizeText + ")");
+            string headerText = L(
+                "▼ Akan Di-Drop: " + incomingTotalCount + " Item" + szPart + " — Lepaskan untuk Simpan!",
+                "▼ Incoming Drop: " + incomingTotalCount + " Item(s)" + szPart + " — Release to Store!",
+                "▼ ドロップ検出: " + incomingTotalCount + " 件" + szPart + " — 離して保管！",
+                "▼ 드롭 감지됨: " + incomingTotalCount + "개 항목" + szPart + " — 놓아서 보관!");
+
+            using (Font hf = new Font("Segoe UI", 7.8f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush hb = new SolidBrush(WithAlpha(th.Accent, alpha)))
+            {
+                StringFormat hFmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+                g.DrawString(headerText, hf, hb, new RectangleF(area.X + Px(10), area.Y + Px(5), area.Width - Px(20), Px(18)), hFmt);
+            }
+
+            // Show up to 4 live preview cards of the exact incoming files being dragged!
+            float gridTop = area.Y + Px(25);
+            float padX = Px(8);
+            float colGap = Px(6);
+            float rowGap = Px(5);
+            float cardW = (area.Width - padX * 2f - colGap) * 0.5f;
+            float cardH = (area.Bottom - gridTop - Px(6) - rowGap) * 0.5f;
+
+            for (int i = 0; i < incomingPreviewItems.Count && i < 4; i++)
+            {
+                DroppedFileItem item = incomingPreviewItems[i];
+                int col = i % 2;
+                int row = i / 2;
+                RectangleF cardR = new RectangleF(
+                    area.X + padX + col * (cardW + colGap),
+                    gridTop + row * (cardH + rowGap),
+                    cardW,
+                    cardH);
+
+                using (GraphicsPath cp = BuildRoundRect(cardR, Px(9)))
+                using (SolidBrush cb = new SolidBrush(WithAlpha(th.BgTop, alpha * 0.65f)))
+                using (Pen cpen = new Pen(WithAlpha(th.Accent, alpha * 0.55f), Px(1f)))
+                {
+                    g.FillPath(cb, cp);
+                    g.DrawPath(cpen, cp);
+                }
+
+                float icoSize = Px(17);
+                float icoX = cardR.X + Px(7);
+                float icoY = cardR.Y + (cardR.Height - icoSize) * 0.5f;
+                if (item.CachedIcon != null && !item.IsDirectory)
+                {
+                    g.DrawImage(item.CachedIcon, new RectangleF(icoX, icoY, icoSize, icoSize));
+                }
+                else
+                {
+                    DrawFolderVector(g, icoX + icoSize * 0.5f, cardR.Y + cardR.Height * 0.5f, Px(6.8f), th.Accent, alpha);
+                }
+
+                float txtX = icoX + icoSize + Px(6);
+                float txtW = Math.Max(Px(24), cardR.Right - txtX - Px(6));
+                string subLine = item.SizeText;
+                if (i == 3 && incomingTotalCount > 4)
+                {
+                    subLine += "  (+" + (incomingTotalCount - 4) + L(" lagi", " more", " 他", " 외") + ")";
+                }
+
+                using (Font nf = new Font("Segoe UI", 7.4f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font sf = new Font("Segoe UI", 6.6f, FontStyle.Regular, GraphicsUnit.Point))
+                using (SolidBrush nb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+                using (SolidBrush sb = new SolidBrush(WithAlpha(th.Accent, alpha * 0.92f)))
+                {
+                    StringFormat elFmt = new StringFormat
+                    {
+                        Trimming = StringTrimming.EllipsisCharacter,
+                        FormatFlags = StringFormatFlags.NoWrap
+                    };
+                    g.DrawString(item.DisplayName, nf, nb, new RectangleF(txtX, cardR.Y + Px(2.5f), txtW, Px(14)), elFmt);
+                    g.DrawString(subLine, sf, sb, new RectangleF(txtX, cardR.Y + Px(16f), txtW, Px(13)), elFmt);
                 }
             }
         }
@@ -2300,14 +3034,61 @@ namespace MochiNotch
             }
             g.Restore(st);
 
-            // Date/Clock + Equalizer inside music card top-right
-            string dayDate = DateTime.Now.ToString("HH:mm • dd MMM");
-            using (Font df = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point))
-            using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+            // Live Now-Playing Song/Video Title Marquee + Artist + Equalizer inside music card top-right
+            float npLeft = musicCard.X + Px(53);
+            float npWidth = Math.Max(Px(60), musicCard.Right - npLeft - Px(10));
+            string curTitle = nowPlayingTitle;
+            string curArtist = nowPlayingArtist;
+
+            if (!string.IsNullOrEmpty(curTitle))
             {
-                g.DrawString(dayDate, df, tb, musicCard.X + Px(54), musicCard.Y + Px(10));
+                RectangleF titleClipRect = new RectangleF(npLeft, musicCard.Y + Px(8), npWidth, Px(17));
+                Region prevClip = g.Clip;
+                g.SetClip(titleClipRect, CombineMode.Intersect);
+                using (Font tf = new Font("Segoe UI", 8.4f, FontStyle.Bold, GraphicsUnit.Point))
+                using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+                {
+                    SizeF tSize = g.MeasureString(curTitle, tf);
+                    if (tSize.Width <= npWidth)
+                    {
+                        g.DrawString(curTitle, tf, tb, npLeft, musicCard.Y + Px(8));
+                    }
+                    else
+                    {
+                        string loopUnit = curTitle + "   •   ";
+                        float unitW = g.MeasureString(loopUnit, tf).Width;
+                        if (unitW < 10f) unitW = tSize.Width + Px(20);
+                        float scrollOff = (animTime * Px(26f)) % unitW;
+                        g.DrawString(loopUnit + curTitle, tf, tb, npLeft - scrollOff, musicCard.Y + Px(8));
+                    }
+                }
+                g.Clip = prevClip;
+
+                string artistDisp = "♪ " + (string.IsNullOrEmpty(curArtist)
+                    ? L("Sedang Diputar", "Now Playing", "再生中", "재생 중")
+                    : curArtist);
+                using (Font af = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point))
+                using (SolidBrush ab = new SolidBrush(WithAlpha(th.Accent, alpha)))
+                {
+                    StringFormat aFmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+                    RectangleF aRect = new RectangleF(npLeft, musicCard.Y + Px(27), npWidth - Px(38), Px(15));
+                    g.DrawString(artistDisp, af, ab, aRect, aFmt);
+                }
+                DrawMiniEqualizer(g, musicCard.Right - Px(42), musicCard.Y + Px(34), Px(30), Px(14), th.Accent, alpha);
             }
-            DrawMiniEqualizer(g, musicCard.X + Px(56), musicCard.Y + Px(37), musicCard.Width - Px(70), Px(15), th.Accent, alpha);
+            else
+            {
+                string dayDate = DateTime.Now.ToString("HH:mm • dd MMM");
+                using (Font df = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font subF = new Font("Segoe UI", 7.1f, FontStyle.Regular, GraphicsUnit.Point))
+                using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+                using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
+                {
+                    g.DrawString(dayDate, df, tb, npLeft, musicCard.Y + Px(8));
+                    g.DrawString(L("Belum ada media", "No media playing", "再生なし", "재생 없음"), subF, sb, npLeft, musicCard.Y + Px(27));
+                }
+                DrawMiniEqualizer(g, musicCard.Right - Px(42), musicCard.Y + Px(34), Px(30), Px(14), th.Accent, alpha);
+            }
 
             // Media buttons row at bottom of music card: Prev, Play/Pause, Next, Vol-, Vol+ (crisp vector icons!)
             string[] mIds = { "media_prev", "media_play", "media_next", "vol_down", "vol_up" };
@@ -2333,10 +3114,11 @@ namespace MochiNotch
             }
 
             // Affection heart progress bar
-            using (Font cf = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font cf = new Font("Segoe UI", 7.8f, FontStyle.Bold, GraphicsUnit.Point))
             using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
             {
-                g.DrawString("Kasih Sayang ♥ " + affectionPoints + "%", cf, tb, careCard.X + Px(10), careCard.Y + Px(8));
+                string affTitle = L("Kasih Sayang ♥ ", "Affection ♥ ", "仲良し度 ♥ ", "호감도 ♥ ") + affectionPoints + "%";
+                g.DrawString(affTitle, cf, tb, careCard.X + Px(10), careCard.Y + Px(8));
             }
             RectangleF barBg = new RectangleF(careCard.X + Px(10), careCard.Y + Px(26), careCard.Width - Px(20), Px(7));
             DrawCuteProgressBar(g, th, barBg, affectionPoints / 100f, alpha);
@@ -2348,8 +3130,8 @@ namespace MochiNotch
             RectangleF mochiBtn = new RectangleF(careCard.X + Px(9), sBtnY + sBtnH + Px(5), careCard.Width - Px(18), sBtnH);
             hitZones.Add(new HitZone("snack_berry", berryBtn));
             hitZones.Add(new HitZone("snack_mochi", mochiBtn));
-            DrawSnackButton(g, th, berryBtn, "Kasih Stroberi", 0, hoveredZoneId == "snack_berry", alpha);
-            DrawSnackButton(g, th, mochiBtn, "Kasih Mochi", 1, hoveredZoneId == "snack_mochi", alpha);
+            DrawSnackButton(g, th, berryBtn, L("Kasih Stroberi", "Feed Berry", "いちごをあげる", "딸기 주기"), 0, hoveredZoneId == "snack_berry", alpha);
+            DrawSnackButton(g, th, mochiBtn, L("Kasih Mochi", "Feed Mochi", "お餅をあげる", "모찌 주기"), 1, hoveredZoneId == "snack_mochi", alpha);
         }
 
         private void DrawPomodoroTab(Graphics g, NotchTheme th, RectangleF area, float alpha)
@@ -2360,15 +3142,23 @@ namespace MochiNotch
                 g.FillPath(bb, bg);
             }
 
+            string modeLoc = (pomoTotalSec == 5 * 60)
+                ? L("Rehat", "Break", "休憩", "휴식")
+                : (pomoTotalSec == 15 * 60)
+                    ? L("Santai", "Relax", "リラックス", "여유")
+                    : L("Fokus", "Focus", "集中", "집중");
+
             string clock = string.Format("{0:00}:{1:00}", pomoRemainSec / 60, pomoRemainSec % 60);
             using (Font bigF = new Font("Segoe UI", 20f, FontStyle.Bold, GraphicsUnit.Point))
-            using (Font subF = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font subF = new Font("Segoe UI", 8.3f, FontStyle.Bold, GraphicsUnit.Point))
             using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             using (SolidBrush ab = new SolidBrush(WithAlpha(th.Accent, alpha)))
             {
                 g.DrawString(clock, bigF, tb, area.X + Px(14), area.Y + Px(10));
                 DrawTomatoVector(g, area.X + Px(22), area.Y + Px(55), Px(4.8f), alpha);
-                string status = (pomoRunning ? "Sedang " : "Siap ") + pomoLabel + " ♥";
+                string status = (pomoRunning
+                    ? L("Sedang ", "Active ", "実行中: ", "진행 중: ")
+                    : L("Siap ", "Ready ", "準備OK: ", "준비: ")) + modeLoc + " ♥";
                 g.DrawString(status, subF, ab, area.X + Px(30), area.Y + Px(48));
             }
 
@@ -2385,17 +3175,25 @@ namespace MochiNotch
             hitZones.Add(new HitZone("pomo_toggle", startRect));
             hitZones.Add(new HitZone("pomo_reset", resetRect));
 
-            DrawActionButton(g, th, startRect, pomoRunning ? "||  Jeda" : "►  Mulai Fokus", true, true, alpha, 8.5f);
-            DrawActionButton(g, th, resetRect, "Reset", hoveredZoneId == "pomo_reset", false, alpha, 8.2f);
+            string startLbl = pomoRunning
+                ? L("||  Jeda", "||  Pause", "||  一時停止", "||  일시정지")
+                : L("►  Mulai Fokus", "►  Start Focus", "►  集中スタート", "►  집중 시작");
+            DrawActionButton(g, th, startRect, startLbl, true, true, alpha, 8.3f);
+            DrawActionButton(g, th, resetRect, L("Reset", "Reset", "リセット", "초기화"), hoveredZoneId == "pomo_reset", false, alpha, 8.0f);
 
             string[] pIds = { "pomo_25", "pomo_5", "pomo_15" };
-            string[] pTxt = { "25m Fokus", "5m Rehat", "15m Santai" };
+            string[] pTxt =
+            {
+                L("25m Fokus", "25m Focus", "25分 集中", "25분 집중"),
+                L("5m Rehat", "5m Break", "5分 休憩", "5분 휴식"),
+                L("15m Santai", "15m Relax", "15分 ゆったり", "15분 여유")
+            };
             float thirdW = (ctrlW - Px(12)) / 3f;
             for (int i = 0; i < 3; i++)
             {
                 RectangleF pr = new RectangleF(ctrlLeft + i * (thirdW + Px(6)), area.Y + Px(52), thirdW, Px(26));
                 hitZones.Add(new HitZone(pIds[i], pr));
-                DrawActionButton(g, th, pr, pTxt[i], hoveredZoneId == pIds[i], false, alpha, 7.8f);
+                DrawActionButton(g, th, pr, pTxt[i], hoveredZoneId == pIds[i], false, alpha, 7.6f);
             }
         }
 
@@ -2412,17 +3210,23 @@ namespace MochiNotch
 
             // Row 1: CPU
             DrawStatRow(g, th, rowX, area.Y + Px(11), rowW,
-                "• Prosesor (CPU)", string.Format("{0:0}%", cpuPercent), cpuPercent / 100f, alpha);
+                L("• Prosesor (CPU)", "• Processor (CPU)", "• プロセッサ (CPU)", "• 프로세서 (CPU)"),
+                string.Format("{0:0}%", cpuPercent), cpuPercent / 100f, alpha);
 
             // Row 2: RAM
             DrawStatRow(g, th, rowX, area.Y + Px(39), rowW,
-                "• Memori (RAM)", string.Format("{0:0.0}/{1:0} GB ({2:0}%)", ramUsedGb, ramTotalGb, ramPercent), ramPercent / 100f, alpha);
+                L("• Memori (RAM)", "• Memory (RAM)", "• メモリ (RAM)", "• 메모리 (RAM)"),
+                string.Format("{0:0.0}/{1:0} GB ({2:0}%)", ramUsedGb, ramTotalGb, ramPercent), ramPercent / 100f, alpha);
 
             // Row 3: Battery / Power
             string batLabel = hasBattery
-                ? (batteryCharging ? "• Baterai (Mengisi Daya)" : "• Baterai Laptop")
-                : "• Daya Listrik PC";
-            string batVal = hasBattery ? (batteryPercent + "%") : "AC Aktif ♥";
+                ? (batteryCharging
+                    ? L("• Baterai (Mengisi Daya)", "• Battery (Charging)", "• バッテリー (充電中)", "• 배터리 (충전 중)")
+                    : L("• Baterai Laptop", "• Laptop Battery", "• バッテリー", "• 노트북 배터리"))
+                : L("• Daya Listrik PC", "• AC Desktop Power", "• AC電源接続", "• PC 전원 연결");
+            string batVal = hasBattery
+                ? (batteryPercent + "%")
+                : L("AC Aktif ♥", "AC Active ♥", "AC 接続中 ♥", "AC 활성 ♥");
             DrawStatRow(g, th, rowX, area.Y + Px(67), rowW,
                 batLabel, batVal, batteryPercent / 100f, alpha);
         }
@@ -2468,7 +3272,16 @@ namespace MochiNotch
             float cx = r.X + r.Width * 0.5f;
             float cy = r.Y + r.Height * 0.5f;
 
-            if (id == "btn_close")
+            if (id == "btn_lang")
+            {
+                using (Font lf = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point))
+                using (SolidBrush lb = new SolidBrush(fg))
+                {
+                    StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                    g.DrawString(Loc.LangCodes[langIndex], lf, lb, r, sf);
+                }
+            }
+            else if (id == "btn_close")
             {
                 using (Pen pen = new Pen(fg, Px(1.8f)))
                 {
@@ -3452,11 +4265,399 @@ namespace MochiNotch
             }
         }
 
+        private void StartMediaSessionScanner()
+        {
+            mediaScannerThread = new Thread(MediaScannerLoop);
+            mediaScannerThread.IsBackground = true;
+            mediaScannerThread.SetApartmentState(ApartmentState.MTA);
+            mediaScannerThread.Start();
+        }
+
+        private void EnsureSmtcInitialized()
+        {
+            if (smtcInitTried) return;
+            smtcInitTried = true;
+            try
+            {
+                winRtAsyncInfoType =
+                    Type.GetType("Windows.Foundation.IAsyncInfo, Windows.Foundation, ContentType=WindowsRuntime") ??
+                    Type.GetType("Windows.Foundation.IAsyncInfo, Windows, ContentType=WindowsRuntime");
+
+                smtcManagerType =
+                    Type.GetType("Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media, ContentType=WindowsRuntime") ??
+                    Type.GetType("Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows, ContentType=WindowsRuntime");
+
+                if (smtcManagerType != null && winRtAsyncInfoType != null)
+                {
+                    MethodInfo reqMethod = smtcManagerType.GetMethod("RequestAsync", BindingFlags.Public | BindingFlags.Static);
+                    if (reqMethod != null)
+                    {
+                        object asyncOp = reqMethod.Invoke(null, null);
+                        smtcSessionManager = WaitWinRtOperation(asyncOp, reqMethod.ReturnType, 600);
+                    }
+                }
+            }
+            catch
+            {
+                smtcSessionManager = null;
+            }
+        }
+
+        private object WaitWinRtOperation(object asyncOp, Type asyncOpInterfaceType, int timeoutMs)
+        {
+            if (asyncOp == null || winRtAsyncInfoType == null || asyncOpInterfaceType == null)
+                return null;
+
+            PropertyInfo statusProp = winRtAsyncInfoType.GetProperty("Status");
+            MethodInfo getResults = asyncOpInterfaceType.GetMethod("GetResults");
+            if (statusProp == null || getResults == null)
+                return null;
+
+            int waited = 0;
+            while (waited < timeoutMs)
+            {
+                object stVal = statusProp.GetValue(asyncOp, null);
+                int st = Convert.ToInt32(stVal);
+                if (st == 1) // Completed
+                {
+                    return getResults.Invoke(asyncOp, null);
+                }
+                if (st == 2 || st == 3) // Canceled or Error
+                {
+                    return null;
+                }
+                Thread.Sleep(15);
+                waited += 15;
+            }
+            return null;
+        }
+
+        private bool TryControlSmtcSession(string methodName)
+        {
+            try
+            {
+                if (smtcSessionManager == null || smtcManagerType == null)
+                    return false;
+
+                MethodInfo getSession = smtcManagerType.GetMethod("GetCurrentSession");
+                if (getSession == null) return false;
+
+                object session = getSession.Invoke(smtcSessionManager, null);
+                if (session == null) return false;
+
+                Type sessionType = getSession.ReturnType;
+                MethodInfo actionMethod = sessionType.GetMethod(methodName);
+                if (actionMethod == null) return false;
+
+                object asyncOp = actionMethod.Invoke(session, null);
+                object res = WaitWinRtOperation(asyncOp, actionMethod.ReturnType, 300);
+                if (res is bool)
+                    return (bool)res;
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        private void MediaScannerLoop()
+        {
+            EnsureSmtcInitialized();
+
+            while (!scannerStopping)
+            {
+                try
+                {
+                    string foundTitle = "";
+                    string foundArtist = "";
+                    bool isPlaying = false;
+
+                    // Layer 1: Native Windows 10/11 System Media Transport Controls (SMTC)
+                    if (QuerySmtcNowPlaying(out foundTitle, out foundArtist, out isPlaying))
+                    {
+                        nowPlayingTitle = foundTitle;
+                        nowPlayingArtist = foundArtist;
+                        nowPlayingActive = isPlaying;
+                    }
+                    else if (QueryWindowTitleNowPlaying(out foundTitle, out foundArtist))
+                    {
+                        // Layer 2: Win32 Window Title Fallback (Spotify, YouTube, SoundCloud, VLC, foobar2000, AIMP, MPC-HC, PotPlayer, mpv)
+                        nowPlayingTitle = foundTitle;
+                        nowPlayingArtist = foundArtist;
+                        nowPlayingActive = true;
+                    }
+                    else
+                    {
+                        nowPlayingTitle = "";
+                        nowPlayingArtist = "";
+                        nowPlayingActive = false;
+                    }
+                }
+                catch
+                {
+                }
+
+                Thread.Sleep(1100);
+            }
+        }
+
+        private bool QuerySmtcNowPlaying(out string title, out string artist, out bool isPlaying)
+        {
+            title = "";
+            artist = "";
+            isPlaying = false;
+
+            if (smtcSessionManager == null || smtcManagerType == null)
+                return false;
+
+            try
+            {
+                MethodInfo getSession = smtcManagerType.GetMethod("GetCurrentSession");
+                if (getSession == null) return false;
+
+                object session = getSession.Invoke(smtcSessionManager, null);
+                if (session == null) return false;
+
+                Type sessionType = getSession.ReturnType;
+
+                // Playback status: 4 = Playing, 5 = Paused
+                MethodInfo getPb = sessionType.GetMethod("GetPlaybackInfo");
+                if (getPb != null)
+                {
+                    object pbInfo = getPb.Invoke(session, null);
+                    if (pbInfo != null)
+                    {
+                        PropertyInfo pbStatusProp = getPb.ReturnType.GetProperty("PlaybackStatus");
+                        if (pbStatusProp != null)
+                        {
+                            int statusVal = Convert.ToInt32(pbStatusProp.GetValue(pbInfo, null));
+                            isPlaying = (statusVal == 4);
+                        }
+                    }
+                }
+
+                MethodInfo tryGetProps = sessionType.GetMethod("TryGetMediaPropertiesAsync");
+                if (tryGetProps == null) return false;
+
+                object asyncProps = tryGetProps.Invoke(session, null);
+                object props = WaitWinRtOperation(asyncProps, tryGetProps.ReturnType, 300);
+                if (props == null) return false;
+
+                Type propsType = props.GetType();
+                // Resolve via interface/projected return type of GetResults()
+                MethodInfo gr = tryGetProps.ReturnType.GetMethod("GetResults");
+                if (gr != null && gr.ReturnType != null)
+                    propsType = gr.ReturnType;
+
+                PropertyInfo titleProp = propsType.GetProperty("Title");
+                PropertyInfo artistProp = propsType.GetProperty("Artist");
+
+                if (titleProp != null)
+                    title = (titleProp.GetValue(props, null) as string ?? "").Trim();
+                if (artistProp != null)
+                    artist = (artistProp.GetValue(props, null) as string ?? "").Trim();
+
+                if (string.IsNullOrEmpty(artist))
+                {
+                    PropertyInfo appProp = sessionType.GetProperty("SourceAppUserModelId");
+                    if (appProp != null)
+                    {
+                        string appId = (appProp.GetValue(session, null) as string ?? "").Trim();
+                        artist = CleanSourceAppName(appId);
+                    }
+                }
+
+                return !string.IsNullOrEmpty(title);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string CleanSourceAppName(string appId)
+        {
+            if (string.IsNullOrEmpty(appId)) return "";
+            string low = appId.ToLowerInvariant();
+            if (low.Contains("spotify")) return "Spotify";
+            if (low.Contains("chrome")) return "Chrome";
+            if (low.Contains("msedge") || low.Contains("edge")) return "Edge";
+            if (low.Contains("firefox")) return "Firefox";
+            if (low.Contains("brave")) return "Brave";
+            if (low.Contains("opera")) return "Opera";
+            if (low.Contains("vivaldi")) return "Vivaldi";
+            if (low.Contains("vlc")) return "VLC";
+            if (low.Contains("applemusic") || low.Contains("itunes")) return "Apple Music";
+            if (low.Contains("zune") || low.Contains("music.ui")) return "Media Player";
+            string baseName = Path.GetFileNameWithoutExtension(appId);
+            return string.IsNullOrEmpty(baseName) ? appId : baseName;
+        }
+
+        private bool QueryWindowTitleNowPlaying(out string title, out string artist)
+        {
+            string bestTitle = "";
+            string bestArtist = "";
+            StringBuilder titleBuf = new StringBuilder(512);
+
+            NativeMethods.EnumWindows((hWnd, lParam) =>
+            {
+                if (hWnd == IntPtr.Zero || !NativeMethods.IsWindowVisible(hWnd))
+                    return true;
+
+                int len = NativeMethods.GetWindowTextLength(hWnd);
+                if (len <= 1 || len > 450)
+                    return true;
+
+                titleBuf.Length = 0;
+                NativeMethods.GetWindowText(hWnd, titleBuf, titleBuf.Capacity);
+                string winTitle = titleBuf.ToString().Trim();
+                if (string.IsNullOrEmpty(winTitle))
+                    return true;
+
+                string proc = GetProcessNameFast(hWnd);
+                if (string.IsNullOrEmpty(proc))
+                    return true;
+
+                string pLow = proc.ToLowerInvariant();
+
+                // 1. Spotify Desktop ("Artist - Track Title" when playing; "Spotify Free"/"Spotify Premium" when idle)
+                if (pLow == "spotify")
+                {
+                    if (!winTitle.Equals("Spotify", StringComparison.OrdinalIgnoreCase) &&
+                        !winTitle.StartsWith("Spotify ", StringComparison.OrdinalIgnoreCase) &&
+                        winTitle.Contains(" - "))
+                    {
+                        int sep = winTitle.IndexOf(" - ", StringComparison.Ordinal);
+                        bestArtist = winTitle.Substring(0, sep).Trim();
+                        bestTitle = winTitle.Substring(sep + 3).Trim();
+                        return false;
+                    }
+                }
+                // 2. Desktop Media Players (VLC, foobar2000, AIMP, MPC-HC, PotPlayer, mpv, MusicBee)
+                else if (pLow == "vlc" || pLow == "foobar2000" || pLow == "aimp" ||
+                         pLow == "mpc-hc" || pLow == "mpc-hc64" || pLow == "mpc-be" || pLow == "mpc-be64" ||
+                         pLow == "potplayermini64" || pLow == "potplayermini" || pLow == "mpv" || pLow == "musicbee")
+                {
+                    string[] suffixes = { " - VLC media player", " - PotPlayer", " - mpv", " - MusicBee", " [foobar2000]" };
+                    string cleaned = winTitle;
+                    for (int i = 0; i < suffixes.Length; i++)
+                    {
+                        if (cleaned.EndsWith(suffixes[i], StringComparison.OrdinalIgnoreCase))
+                            cleaned = cleaned.Substring(0, cleaned.Length - suffixes[i].Length).Trim();
+                    }
+                    if (!string.IsNullOrEmpty(cleaned) &&
+                        !cleaned.Equals("VLC media player", StringComparison.OrdinalIgnoreCase) &&
+                        !cleaned.Equals("PotPlayer", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bestTitle = cleaned;
+                        bestArtist = proc.ToUpperInvariant();
+                        return false;
+                    }
+                }
+                // 3. Web Browsers (YouTube, YouTube Music, SoundCloud, Spotify Web, Apple Music, Twitch, Netflix)
+                else if (KnownBrowserProcesses.Contains(pLow))
+                {
+                    string cleaned = StripLeadingNotificationCount(winTitle);
+                    string[] browserSuffixes =
+                    {
+                        " - Google Chrome", " - Microsoft\u200B Edge", " - Microsoft Edge",
+                        " - Brave", " - Mozilla Firefox", " \u2014 Mozilla Firefox",
+                        " - Opera", " - Vivaldi", " - Zen Browser", " - Arc"
+                    };
+                    for (int i = 0; i < browserSuffixes.Length; i++)
+                    {
+                        if (cleaned.EndsWith(browserSuffixes[i], StringComparison.OrdinalIgnoreCase))
+                        {
+                            cleaned = cleaned.Substring(0, cleaned.Length - browserSuffixes[i].Length).Trim();
+                            break;
+                        }
+                    }
+
+                    string[,] mediaSites =
+                    {
+                        { " - YouTube Music", "YouTube Music" },
+                        { " - YouTube", "YouTube" },
+                        { " | Spotify", "Spotify Web" },
+                        { " - Spotify", "Spotify Web" },
+                        { " - SoundCloud", "SoundCloud" },
+                        { " | SoundCloud", "SoundCloud" },
+                        { " - Twitch", "Twitch" },
+                        { " - Netflix", "Netflix" }
+                    };
+
+                    for (int i = 0; i < mediaSites.GetLength(0); i++)
+                    {
+                        string siteSuf = mediaSites[i, 0];
+                        string siteName = mediaSites[i, 1];
+                        if (cleaned.EndsWith(siteSuf, StringComparison.OrdinalIgnoreCase))
+                        {
+                            string mediaName = cleaned.Substring(0, cleaned.Length - siteSuf.Length).Trim();
+                            if (!string.IsNullOrEmpty(mediaName) &&
+                                !mediaName.Equals("YouTube", StringComparison.OrdinalIgnoreCase) &&
+                                !mediaName.Equals("Home", StringComparison.OrdinalIgnoreCase))
+                            {
+                                bestTitle = mediaName;
+                                bestArtist = siteName;
+                                return false;
+                            }
+                        }
+                    }
+                }
+
+                return true;
+            }, IntPtr.Zero);
+
+            title = bestTitle;
+            artist = bestArtist;
+            return !string.IsNullOrEmpty(bestTitle);
+        }
+
+        private static string StripLeadingNotificationCount(string s)
+        {
+            // Strips "(1) " or "(24) " at the start of YouTube/browser titles
+            if (string.IsNullOrEmpty(s) || s[0] != '(') return s;
+            int close = s.IndexOf(')');
+            if (close > 1 && close <= 6)
+            {
+                for (int i = 1; i < close; i++)
+                {
+                    if (!char.IsDigit(s[i])) return s;
+                }
+                return s.Substring(close + 1).TrimStart();
+            }
+            return s;
+        }
+
+        private static string GetProcessNameFast(IntPtr hWnd)
+        {
+            uint pid;
+            NativeMethods.GetWindowThreadProcessId(hWnd, out pid);
+            if (pid == 0) return null;
+
+            IntPtr hProc = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc == IntPtr.Zero) return null;
+            try
+            {
+                StringBuilder buf = new StringBuilder(512);
+                int sz = buf.Capacity;
+                if (NativeMethods.QueryFullProcessImageName(hProc, 0, buf, ref sz))
+                {
+                    return Path.GetFileNameWithoutExtension(buf.ToString());
+                }
+            }
+            finally
+            {
+                NativeMethods.CloseHandle(hProc);
+            }
+            return null;
+        }
+
         protected override void Dispose(bool disposing)
         {
             scannerStopping = true;
             if (disposing)
             {
+                SaveUserSettings();
                 if (frameTimer != null) frameTimer.Dispose();
                 if (trayIcon != null)
                 {
@@ -3468,6 +4669,7 @@ namespace MochiNotch
                 for (int i = 0; i < droppedFiles.Count; i++)
                     droppedFiles[i].Dispose();
                 droppedFiles.Clear();
+                ClearIncomingDropPreview();
             }
             base.Dispose(disposing);
         }

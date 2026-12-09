@@ -13,7 +13,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch Setup Installer")]
 [assembly: AssemblyDescription("Installer & Uninstaller for MochiNotch Cute Windows Notch")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.3.1.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
 
 namespace MochiNotchSetup
 {
@@ -21,10 +21,11 @@ namespace MochiNotchSetup
     {
         public const string AppId = "MochiNotch";
         public const string AppDisplayName = "MochiNotch - Cute Windows Notch";
-        public const string AppVersion = "1.3.1";
+        public const string AppVersion = "1.4.0";
         public const string AppPublisher = "MochiNotch";
         public const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MochiNotch";
         public const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        public const string SettingsRegKey = @"Software\MochiNotch";
 
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
@@ -332,6 +333,8 @@ namespace MochiNotchSetup
     public sealed class MochiSetupForm : Form
     {
         private readonly float S;
+        private readonly Panel header;
+        private readonly Label lblDir;
         private readonly TextBox txtPath;
         private readonly CheckBox chkStartMenu;
         private readonly CheckBox chkDesktop;
@@ -340,12 +343,37 @@ namespace MochiNotchSetup
         private readonly Button btnInstall;
         private readonly Button btnUninstall;
         private readonly Label lblStatus;
+        private readonly ComboBox cmbLang;
+        private int langIndex = 0;
+
+        private string L(string id, string en, string ja, string ko)
+        {
+            switch (langIndex)
+            {
+                case 1: return en;
+                case 2: return ja;
+                case 3: return ko;
+                default: return id;
+            }
+        }
 
         public MochiSetupForm()
         {
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
             {
                 S = Math.Max(1.0f, g.DpiX / 96.0f);
+            }
+
+            try
+            {
+                using (RegistryKey sk = Registry.CurrentUser.OpenSubKey(SetupEngine.SettingsRegKey, false))
+                {
+                    if (sk != null && sk.GetValue("Language") != null)
+                        langIndex = Math.Max(0, Math.Min(3, Convert.ToInt32(sk.GetValue("Language"))));
+                }
+            }
+            catch
+            {
             }
 
             Text = "MochiNotch Setup v" + SetupEngine.AppVersion;
@@ -367,17 +395,34 @@ namespace MochiNotchSetup
             }
 
             // Cute Header Panel painted with Mochi Cat & Top Notch Banner
-            Panel header = new Panel
+            header = new Panel
             {
                 Bounds = new Rectangle(0, 0, PxI(460), PxI(106)),
                 BackColor = Color.FromArgb(17, 13, 25)
             };
             header.Paint += OnPaintHeader;
+
+            cmbLang = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Font = new Font("Segoe UI", 8.2f, FontStyle.Bold),
+                BackColor = Color.FromArgb(36, 29, 50),
+                ForeColor = Color.FromArgb(255, 210, 228),
+                FlatStyle = FlatStyle.Flat,
+                Bounds = new Rectangle(PxI(352), PxI(12), PxI(94), PxI(24))
+            };
+            cmbLang.Items.AddRange(new object[] { "ID - Indo", "EN - English", "JA - 日本語", "KO - 한국어" });
+            cmbLang.SelectedIndex = langIndex;
+            cmbLang.SelectedIndexChanged += (s, e) =>
+            {
+                langIndex = cmbLang.SelectedIndex;
+                ApplySetupLocalization();
+            };
+            header.Controls.Add(cmbLang);
             Controls.Add(header);
 
-            Label lblDir = new Label
+            lblDir = new Label
             {
-                Text = "Lokasi Instalasi:",
                 Font = new Font("Segoe UI", 9.0f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(255, 160, 198),
                 Bounds = new Rectangle(PxI(24), PxI(118), PxI(412), PxI(20))
@@ -395,10 +440,10 @@ namespace MochiNotchSetup
             };
             Controls.Add(txtPath);
 
-            chkStartMenu = MakeCheckBox("Buat Shortcut di Start Menu Windows", PxI(178), true);
-            chkDesktop = MakeCheckBox("Buat Shortcut di Desktop", PxI(205), true);
-            chkStartup = MakeCheckBox("Jalankan Otomatis Saat Windows Menyala (Startup)", PxI(232), true);
-            chkLaunch = MakeCheckBox("Langsung Buka MochiNotch Setelah Install", PxI(259), true);
+            chkStartMenu = MakeCheckBox("", PxI(178), true);
+            chkDesktop = MakeCheckBox("", PxI(205), true);
+            chkStartup = MakeCheckBox("", PxI(232), true);
+            chkLaunch = MakeCheckBox("", PxI(259), true);
 
             Controls.Add(chkStartMenu);
             Controls.Add(chkDesktop);
@@ -409,9 +454,6 @@ namespace MochiNotchSetup
 
             lblStatus = new Label
             {
-                Text = alreadyInstalled
-                    ? "Status: Sudah terpasang & terdaftar di Programs and Features ♥"
-                    : "Status: Siap dipasang & didaftarkan ke Programs and Features ♥",
                 Font = new Font("Segoe UI", 8.5f, FontStyle.Regular),
                 ForeColor = Color.FromArgb(195, 175, 195),
                 Bounds = new Rectangle(PxI(24), PxI(293), PxI(412), PxI(20))
@@ -420,7 +462,6 @@ namespace MochiNotchSetup
 
             btnInstall = new Button
             {
-                Text = alreadyInstalled ? "Update / Install Ulang ♥" : "Install Sekarang ♥",
                 Font = new Font("Segoe UI", 10.0f, FontStyle.Bold),
                 BackColor = Color.FromArgb(255, 132, 182),
                 ForeColor = Color.FromArgb(24, 16, 28),
@@ -434,7 +475,6 @@ namespace MochiNotchSetup
 
             btnUninstall = new Button
             {
-                Text = "Uninstall",
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
                 BackColor = Color.FromArgb(46, 36, 62),
                 ForeColor = Color.FromArgb(255, 190, 212),
@@ -447,6 +487,32 @@ namespace MochiNotchSetup
             btnUninstall.FlatAppearance.BorderSize = 1;
             btnUninstall.Click += OnUninstallClick;
             Controls.Add(btnUninstall);
+
+            ApplySetupLocalization();
+        }
+
+        private void ApplySetupLocalization()
+        {
+            bool alreadyInstalled = SetupEngine.IsInstalled();
+            lblDir.Text = L("Lokasi Instalasi:", "Install Location:", "インストール先:", "설치 위치:");
+            chkStartMenu.Text = L("Buat Shortcut di Start Menu Windows", "Create Start Menu Shortcut", "スタートメニューにショートカットを作成", "시작 메뉴 바로가기 만들기");
+            chkDesktop.Text = L("Buat Shortcut di Desktop", "Create Desktop Shortcut", "デスクトップにショートカットを作成", "바탕화면 바로가기 만들기");
+            chkStartup.Text = L("Jalankan Otomatis Saat Windows Menyala (Startup)", "Run Automatically at Windows Startup", "Windows起動時に自動実行する", "Windows 시작 시 자동 실행");
+            chkLaunch.Text = L("Langsung Buka MochiNotch Setelah Install", "Launch MochiNotch After Install", "インストール後にMochiNotchを起動", "설치 후 바로 MochiNotch 실행");
+            lblStatus.Text = alreadyInstalled
+                ? L("Status: Sudah terpasang & terdaftar di Programs and Features ♥",
+                    "Status: Already installed & registered in Programs and Features ♥",
+                    "状態: インストール済み (プログラムと機能に登録済み) ♥",
+                    "상태: 이미 설치됨 (프로그램 및 기능에 등록됨) ♥")
+                : L("Status: Siap dipasang & didaftarkan ke Programs and Features ♥",
+                    "Status: Ready to install & register in Programs and Features ♥",
+                    "状態: インストール準備完了 ♥",
+                    "상태: 설치 준비 완료 ♥");
+            btnInstall.Text = alreadyInstalled
+                ? L("Update / Install Ulang ♥", "Update / Reinstall ♥", "アップデート / 再インストール ♥", "업데이트 / 재설치 ♥")
+                : L("Install Sekarang ♥", "Install Now ♥", "今すぐインストール ♥", "지금 설치 ♥");
+            btnUninstall.Text = L("Uninstall", "Uninstall", "削除", "제거");
+            header.Invalidate();
         }
 
         private int PxI(float v) { return (int)Math.Round(v * S); }
@@ -521,13 +587,17 @@ namespace MochiNotchSetup
                 g.DrawArc(mouthP, cx, cy + r * 0.05f, r * 0.20f, r * 0.18f, 5, 165);
             }
 
-            using (Font tf = new Font("Segoe UI", 14.0f, FontStyle.Bold))
-            using (Font sf = new Font("Segoe UI", 8.8f, FontStyle.Regular))
+            using (Font tf = new Font("Segoe UI", 13.0f, FontStyle.Bold))
+            using (Font sf = new Font("Segoe UI", 8.2f, FontStyle.Regular))
             using (SolidBrush tb = new SolidBrush(Color.FromArgb(255, 246, 250)))
             using (SolidBrush sb = new SolidBrush(Color.FromArgb(255, 152, 192)))
             {
-                g.DrawString("MochiNotch Installer ♥", tf, tb, Px(100), Px(26));
-                g.DrawString("Notch Lucu, Auto-Hide Browser & Kantong File Sementara", sf, sb, Px(102), Px(58));
+                g.DrawString("MochiNotch v" + SetupEngine.AppVersion + " ♥", tf, tb, Px(98), Px(26));
+                g.DrawString(L(
+                    "Notch Lucu, Deteksi Lagu, Drop File & Multi-Bahasa",
+                    "Cute Notch, Now Playing, File Drop & Multi-Language",
+                    "かわいいノッチ・曲名検出・一時ファイル・多言語対応",
+                    "귀여운 노치 • 곡 제목 감지 • 파일 드롭 • 다국어"), sf, sb, Px(100), Px(58));
             }
 
             using (Pen bottomLine = new Pen(Color.FromArgb(80, 255, 135, 183), 1f))
@@ -548,8 +618,20 @@ namespace MochiNotchSetup
             try
             {
                 btnInstall.Enabled = false;
-                lblStatus.Text = "Sedang memasang MochiNotch ke Windows...";
+                lblStatus.Text = L("Sedang memasang MochiNotch...", "Installing MochiNotch...", "MochiNotchをインストール中...", "MochiNotch 설치 중...");
                 Application.DoEvents();
+
+                // Save chosen language before launching MochiNotch!
+                try
+                {
+                    using (RegistryKey sk = Registry.CurrentUser.CreateSubKey(SetupEngine.SettingsRegKey))
+                    {
+                        if (sk != null) sk.SetValue("Language", langIndex, RegistryValueKind.DWord);
+                    }
+                }
+                catch
+                {
+                }
 
                 SetupEngine.PerformInstall(
                     targetDir,
@@ -558,12 +640,17 @@ namespace MochiNotchSetup
                     chkStartup.Checked,
                     chkLaunch.Checked);
 
-                lblStatus.Text = "Instalasi selesai! Terdaftar di Programs and Features ♥";
+                lblStatus.Text = L(
+                    "Instalasi selesai! Terdaftar di Programs and Features ♥",
+                    "Installation complete! Registered in Programs and Features ♥",
+                    "インストール完了！プログラムと機能に登録されました ♥",
+                    "설치 완료! 프로그램 및 기능에 등록되었습니다 ♥");
                 MessageBox.Show(
-                    "MochiNotch berhasil dipasang!\n\n" +
-                    "• Terdaftar resmi di Control Panel -> Programs and Features\n" +
-                    "• Siap digunakan di bagian atas layar Windows kamu (^ω^) ♥",
-                    "Instalasi Berhasil",
+                    L("MochiNotch berhasil dipasang!\n\n• Terdaftar resmi di Control Panel -> Programs and Features\n• Siap digunakan di bagian atas layar Windows kamu (^ω^) ♥",
+                      "MochiNotch installed successfully!\n\n• Registered in Control Panel -> Programs and Features\n• Ready at the top of your Windows screen (^ω^) ♥",
+                      "MochiNotchのインストールが完了しました！\n\n• 「プログラムと機能」に登録済み\n• 画面上部ですぐに使えます (^ω^) ♥",
+                      "MochiNotch 설치가 완료되었습니다!\n\n• 제어판 -> 프로그램 및 기능에 등록됨\n• 화면 상단에서 바로 사용할 수 있어요 (^ω^) ♥"),
+                    "MochiNotch Setup",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
                 Close();
