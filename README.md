@@ -11,9 +11,10 @@ Widget **Notch / Dynamic Island** bergaya imut (Kawaii) untuk Windows 10 & Windo
 
 ## ✨ Fitur Utama
 - **Animasi Pegas Halus (60 FPS)** & transparansi per-piksel (`UpdateLayeredWindow`) — area di luar notch 100% tembus klik!
-- **🎵 Deteksi Lagu Real-Time + ♫ Lirik Sinkron Otomatis (*Live Synced Lyrics*)**:
+- **🎵 Deteksi Lagu Real-Time + ♫ Multi-Source Lirik Sinkron (Global, J-Pop, K-Pop & Anime)**:
   - Otomatis mendeteksi **judul lagu / video, nama artis, dan *timeline* detik lagu** yang sedang diputar di **Spotify, YouTube, YouTube Music, Apple Music, SoundCloud, Chrome, Edge, Brave, Firefox, VLC**, dll., lengkap dengan *waveform* yang bergerak mengikuti suara asli Windows (`IAudioMeterInformation`).
-  - **♫ Lirik Karaoke Real-Time (LRCLIB `.lrc`)**: Otomatis mencari lirik waktu-nyata dan menampilkannya secara sinkron baik di **Notch Mini (Lirik Jalan di sebelah jam)** maupun di tab khusus **`♫ Lirik`** (tampilan 3 baris karaoke mulus + tombol penyesuaian sinkronisasi **`-0.5s` / `+0.5s`**).
+  - **♫ 3 Sumber Lirik `.LRC` Otomatis (NetEase Cloud Music + LRCLIB + KuGou Music)**: Mendukung penuh lagu **J-Pop, Anime, Vocaloid, K-Pop, Indonesia, maupun Barat**, lengkap dengan pembersih judul MV Jepang/Korea (`「...」`, `『...』`, `'...' MV`) serta tombol **`[Roma]`** untuk menampilkan lirik **Romaji / Romanisasi Latin** agar mudah ikut menyanyi!
+  - Tampil sinkron baik di **Notch Mini (Lirik Jalan di sebelah jam)** maupun di tab khusus **`♫ Lirik`** (tampilan 3 baris karaoke mulus + pengatur *offset* **`-0.5s` / `+0.5s`**).
 - **📁 Drop File & Folder Sementara + *Auto-Expand & Live Incoming Preview***:
   - Saat menarik **file maupun folder** dari File Explorer / Desktop menuju area notch di bagian atas layar, MochiNotch **otomatis mendeteksi gerakan drag (`SysDragImage` & zona pendekatan notch)**, langsung membuka panel **Drop File**, dan **menampilkan *live preview* ikon, nama file/folder, jumlah isi folder, maupun ukuran file** bahkan sebelum tombol mouse dilepas!
   - Dilengkapi manifest `asInvoker` & filter pesan Windows UIPI agar Drag & Drop dari File Explorer berjalan 100% mulus di Windows 10 & Windows 11.

@@ -21,7 +21,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.6.0.0")]
+[assembly: AssemblyVersion("1.6.1.0")]
 
 namespace MochiNotch
 {
@@ -454,7 +454,9 @@ namespace MochiNotch
         public bool Found;
         public bool IsSynced;
         public bool IsInstrumental;
+        public string SourceName = "";
         public List<LyricEntry> Lines = new List<LyricEntry>();
+        public List<LyricEntry> RomaLines = new List<LyricEntry>();
     }
 
     internal static class Loc
@@ -572,7 +574,7 @@ namespace MochiNotch
         private const string SettingsRegKey = @"Software\MochiNotch";
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.6.0";
+        public const string AppVersionString = "1.6.1";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -619,7 +621,9 @@ namespace MochiNotch
         private readonly object lyricsLock = new object();
         private readonly Dictionary<string, CachedLyricsData> lyricsCache = new Dictionary<string, CachedLyricsData>(StringComparer.OrdinalIgnoreCase);
         private List<LyricEntry> activeLyricsList = new List<LyricEntry>();
+        private List<LyricEntry> activeRomaLyricsList = new List<LyricEntry>();
         private string lyricsCurrentKey = "";
+        private volatile string lyricsSourceName = "";
         private volatile bool lyricsIsFetching = false;
         private volatile bool lyricsIsSynced = false;
         private volatile bool lyricsIsInstrumental = false;
@@ -628,12 +632,14 @@ namespace MochiNotch
         private int currentLyricIndex = -1;
         private string prevLyricText = "";
         private string currentLyricText = "";
+        private string currentOrigSubText = "";
         private string nextLyricText = "";
         private float lyricSlideAnim = 1f;
         private float lyricMarqueeTimer = 0f;
         private double liveDisplayPosSec = 0.0;
         private double liveDisplayDurSec = 0.0;
         private bool showCompactLyrics = true;
+        private bool preferRomanizedLyrics = false;
 
         // Cute Pet animation states
         private float animTime = 0f;
@@ -1024,6 +1030,10 @@ namespace MochiNotch
                         if (miniLyrVal != null)
                             showCompactLyrics = (Convert.ToInt32(miniLyrVal) != 0);
 
+                        object romaVal = key.GetValue("PreferRomanizedLyrics");
+                        if (romaVal != null)
+                            preferRomanizedLyrics = (Convert.ToInt32(romaVal) != 0);
+
                         object offVal = key.GetValue("HorizontalOffset");
                         if (offVal != null)
                             horizontalOffset = Convert.ToInt32(offVal);
@@ -1077,6 +1087,7 @@ namespace MochiNotch
                         key.SetValue("AutoHideMode", browserHideMode, RegistryValueKind.DWord);
                         key.SetValue("AutoHideFullscreen", autoHideOnFullscreen ? 1 : 0, RegistryValueKind.DWord);
                         key.SetValue("ShowCompactLyrics", showCompactLyrics ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("PreferRomanizedLyrics", preferRomanizedLyrics ? 1 : 0, RegistryValueKind.DWord);
                         key.SetValue("HorizontalOffset", horizontalOffset, RegistryValueKind.DWord);
                         key.SetValue("ScreenIndex", screenIndex, RegistryValueKind.DWord);
                         key.SetValue("AffectionLevel", affectionLevel, RegistryValueKind.DWord);
@@ -1227,6 +1238,20 @@ namespace MochiNotch
                 SaveUserSettings();
             };
             menu.Items.Add(miniLyricItem);
+
+            ToolStripMenuItem romaLyricItem = new ToolStripMenuItem(L(
+                "♫ Lirik Romaji / Latin (J-Pop & K-Pop)",
+                "♫ Romaji / Romanized Lyrics (J-Pop & K-Pop)",
+                "♫ ローマ字歌詞表示 (J-POP / K-POP)",
+                "♫ 로마자 발음 가사 표시 (J-Pop / K-Pop)"));
+            romaLyricItem.Checked = preferRomanizedLyrics;
+            romaLyricItem.Click += (s, e) =>
+            {
+                preferRomanizedLyrics = !preferRomanizedLyrics;
+                romaLyricItem.Checked = preferRomanizedLyrics;
+                SaveUserSettings();
+            };
+            menu.Items.Add(romaLyricItem);
 
             ToolStripMenuItem browserMenu = new ToolStripMenuItem(L(
                 "• Auto-Hide Saat Banyak Tab (Semua Aplikasi)",
@@ -2066,6 +2091,20 @@ namespace MochiNotch
                     SetSpeech(showCompactLyrics
                         ? L("Lirik jalan di Notch Mini diaktifkan~ ♫", "Compact Notch live lyrics enabled~ ♫", "ミニノッチ歌詞表示をオンにしたよ~ ♫", "미니 노치 가사 표시 켜짐~ ♫")
                         : L("Lirik di Notch Mini dimatikan~ ♪", "Compact Notch live lyrics disabled~ ♪", "ミニノッチ歌詞表示をオフにしたよ~ ♪", "미니 노치 가사 표시 꺼짐~ ♪"));
+                    break;
+                case "lyric_roma_toggle":
+                    preferRomanizedLyrics = !preferRomanizedLyrics;
+                    SaveUserSettings();
+                    RebuildContextMenu();
+                    SetSpeech(preferRomanizedLyrics
+                        ? L("Mode Romaji / Romanisasi J-Pop & K-Pop aktif! Yuk nyanyi bareng~ ♫",
+                            "Romaji / Romanized J-Pop & K-Pop lyrics ON! Sing along~ ♫",
+                            "ローマ字歌詞モードをオンにしたよ~ ♫",
+                            "로마자 가사 모드를 켰어요! 같이 불러요~ ♫")
+                        : L("Kembali ke huruf asli (Kanji / Hangul / Original)~ ♪",
+                            "Switched back to original script (Kanji / Hangul)~ ♪",
+                            "オリジナル文字 (漢字/ハングル) に戻したよ~ ♪",
+                            "원본 문자 (한글/한자) 표시로 돌아왔어요~ ♪"));
                     break;
                 case "lyric_retry":
                     if (!string.IsNullOrEmpty(nowPlayingTitle))
@@ -3358,45 +3397,59 @@ namespace MochiNotch
             curRight = retryR.X - gap;
 
             string miniLabel = showCompactLyrics
-                ? L("Mini: ON", "Mini: ON", "ミニ:ON", "미니:ON")
-                : L("Mini: OFF", "Mini: OFF", "ミニ:OFF", "미니:OFF");
-            RectangleF miniR = new RectangleF(curRight - Px(54), area.Y, Px(54), barH);
+                ? L("Mini:ON", "Mini:ON", "ミニ:ON", "미니:ON")
+                : L("Mini:OFF", "Mini:OFF", "ミニ:OFF", "미니:OFF");
+            RectangleF miniR = new RectangleF(curRight - Px(50), area.Y, Px(50), barH);
             hitZones.Add(new HitZone("lyric_mini_toggle", miniR));
-            DrawActionButton(g, th, miniR, miniLabel, hoveredZoneId == "lyric_mini_toggle", showCompactLyrics, alpha, 7.0f);
+            DrawActionButton(g, th, miniR, miniLabel, hoveredZoneId == "lyric_mini_toggle", showCompactLyrics, alpha, 6.9f);
             curRight = miniR.X - gap;
 
-            RectangleF plusR = new RectangleF(curRight - Px(33), area.Y, Px(33), barH);
+            bool hasRomaAvailable;
+            lock (lyricsLock)
+            {
+                hasRomaAvailable = (activeRomaLyricsList.Count > 0);
+            }
+            if (hasRomaAvailable)
+            {
+                RectangleF romaR = new RectangleF(curRight - Px(38), area.Y, Px(38), barH);
+                hitZones.Add(new HitZone("lyric_roma_toggle", romaR));
+                DrawActionButton(g, th, romaR, "Roma", hoveredZoneId == "lyric_roma_toggle", preferRomanizedLyrics, alpha, 6.9f);
+                curRight = romaR.X - gap;
+            }
+
+            RectangleF plusR = new RectangleF(curRight - Px(32), area.Y, Px(32), barH);
             hitZones.Add(new HitZone("lyric_plus", plusR));
-            DrawActionButton(g, th, plusR, "+0.5s", hoveredZoneId == "lyric_plus", false, alpha, 6.9f);
+            DrawActionButton(g, th, plusR, "+0.5s", hoveredZoneId == "lyric_plus", false, alpha, 6.8f);
             curRight = plusR.X - gap;
 
-            RectangleF minusR = new RectangleF(curRight - Px(33), area.Y, Px(33), barH);
+            RectangleF minusR = new RectangleF(curRight - Px(32), area.Y, Px(32), barH);
             hitZones.Add(new HitZone("lyric_minus", minusR));
-            DrawActionButton(g, th, minusR, "-0.5s", hoveredZoneId == "lyric_minus", false, alpha, 6.9f);
+            DrawActionButton(g, th, minusR, "-0.5s", hoveredZoneId == "lyric_minus", false, alpha, 6.8f);
             curRight = minusR.X - gap;
 
             if (Math.Abs(lyricOffsetSec) >= 0.05)
             {
                 string offTxt = FormatSignedOffset(lyricOffsetSec);
-                RectangleF offR = new RectangleF(curRight - Px(38), area.Y, Px(38), barH);
+                RectangleF offR = new RectangleF(curRight - Px(36), area.Y, Px(36), barH);
                 hitZones.Add(new HitZone("lyric_reset", offR));
-                DrawActionButton(g, th, offR, offTxt, hoveredZoneId == "lyric_reset", true, alpha, 6.9f);
+                DrawActionButton(g, th, offR, offTxt, hoveredZoneId == "lyric_reset", true, alpha, 6.8f);
                 curRight = offR.X - gap;
             }
 
-            // Left status header: Track time + title
+            // Left status header: Track time + [Source] + title
             string curTitle = nowPlayingTitle;
             string headerInfo;
             if (string.IsNullOrEmpty(curTitle))
             {
-                headerInfo = L("♫ Lirik Sinkron Otomatis", "♫ Auto-Synced Lyrics", "♫ 自動同期歌詞", "♫ 자동 싱크 가사");
+                headerInfo = L("♫ Lirik Sinkron (LRCLIB • NetEase • KuGou)", "♫ Synced Lyrics (LRCLIB • NetEase • KuGou)", "♫ 同期歌詞 (LRCLIB • NetEase • KuGou)", "♫ 싱크 가사 (LRCLIB • NetEase • KuGou)");
             }
             else
             {
                 string timeBadge = FormatMmSs(liveDisplayPosSec);
                 if (liveDisplayDurSec > 1.0)
                     timeBadge += "/" + FormatMmSs(liveDisplayDurSec);
-                headerInfo = "♫ " + timeBadge + " • " + curTitle;
+                string srcTag = string.IsNullOrEmpty(lyricsSourceName) ? "" : (" [" + lyricsSourceName + "]");
+                headerInfo = "♫ " + timeBadge + srcTag + " • " + curTitle;
             }
 
             float hdrMaxW = Math.Max(Px(50), curRight - area.X - Px(4));
@@ -3531,14 +3584,16 @@ namespace MochiNotch
             float innerPadX = stage.X + Px(14);
             float innerPadW = stage.Width - Px(28);
 
-            // 1. Previous lyric line (top, softly faded)
-            if (!string.IsNullOrEmpty(prevLyricText))
+            // 1. Top line: Original Japanese/Korean line when Roma mode is ON, otherwise previous lyric line
+            string topStageLine = !string.IsNullOrEmpty(currentOrigSubText) ? currentOrigSubText : prevLyricText;
+            if (!string.IsNullOrEmpty(topStageLine))
             {
-                using (Font pf = new Font("Segoe UI", 7.4f, FontStyle.Regular, GraphicsUnit.Point))
-                using (SolidBrush pb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * 0.44f)))
+                float topAlpha = !string.IsNullOrEmpty(currentOrigSubText) ? 0.72f : 0.44f;
+                using (Font pf = new Font("Segoe UI", 7.5f, FontStyle.Regular, GraphicsUnit.Point))
+                using (SolidBrush pb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * topAlpha)))
                 {
                     RectangleF prevR = new RectangleF(innerPadX, stage.Y + Px(4) + slideOffsetPx * 0.5f, innerPadW, Px(18));
-                    g.DrawString(prevLyricText, pf, pb, prevR, centerFmt);
+                    g.DrawString(topStageLine, pf, pb, prevR, centerFmt);
                 }
             }
 
@@ -5747,7 +5802,9 @@ namespace MochiNotch
                 lock (lyricsLock)
                 {
                     lyricsCurrentKey = "";
+                    lyricsSourceName = "";
                     activeLyricsList.Clear();
+                    activeRomaLyricsList.Clear();
                     lyricsIsFetching = false;
                     lyricsIsInstrumental = false;
                     lyricsNotFound = false;
@@ -5821,6 +5878,7 @@ namespace MochiNotch
                 currentLyricIndex = -1;
                 prevLyricText = "";
                 currentLyricText = "";
+                currentOrigSubText = "";
                 nextLyricText = "";
                 liveDisplayPosSec = 0.0;
                 liveDisplayDurSec = 0.0;
@@ -5836,34 +5894,20 @@ namespace MochiNotch
 
             lock (lyricsLock)
             {
-                int count = activeLyricsList.Count;
+                bool useRoma = preferRomanizedLyrics && (activeRomaLyricsList.Count > 0);
+                List<LyricEntry> primaryList = useRoma ? activeRomaLyricsList : activeLyricsList;
+                int count = primaryList.Count;
                 if (count == 0)
                 {
                     currentLyricIndex = -1;
                     prevLyricText = "";
                     currentLyricText = "";
+                    currentOrigSubText = "";
                     nextLyricText = "";
                     return;
                 }
 
-                // Binary search for active lyric line at effectiveTime
-                int lo = 0;
-                int hi = count - 1;
-                int foundIdx = -1;
-                while (lo <= hi)
-                {
-                    int mid = (lo + hi) >> 1;
-                    if (activeLyricsList[mid].TimeSec <= effectiveTime)
-                    {
-                        foundIdx = mid;
-                        lo = mid + 1;
-                    }
-                    else
-                    {
-                        hi = mid - 1;
-                    }
-                }
-
+                int foundIdx = BinarySearchLyricIndex(primaryList, effectiveTime);
                 if (foundIdx != currentLyricIndex)
                 {
                     currentLyricIndex = foundIdx;
@@ -5871,10 +5915,44 @@ namespace MochiNotch
                     lyricMarqueeTimer = 0f;
                 }
 
-                prevLyricText = (foundIdx > 0) ? activeLyricsList[foundIdx - 1].Text : "";
-                currentLyricText = (foundIdx >= 0) ? activeLyricsList[foundIdx].Text : "♪ • • • ♪";
-                nextLyricText = (foundIdx + 1 < count) ? activeLyricsList[foundIdx + 1].Text : "";
+                prevLyricText = (foundIdx > 0) ? primaryList[foundIdx - 1].Text : "";
+                currentLyricText = (foundIdx >= 0) ? primaryList[foundIdx].Text : "♪ • • • ♪";
+                nextLyricText = (foundIdx + 1 < count) ? primaryList[foundIdx + 1].Text : "";
+
+                if (useRoma && activeLyricsList.Count > 0)
+                {
+                    int origIdx = BinarySearchLyricIndex(activeLyricsList, effectiveTime);
+                    string origLine = (origIdx >= 0) ? activeLyricsList[origIdx].Text : "";
+                    currentOrigSubText = (origLine != "♪ • • • ♪" && !string.Equals(origLine, currentLyricText, StringComparison.OrdinalIgnoreCase))
+                        ? origLine
+                        : "";
+                }
+                else
+                {
+                    currentOrigSubText = "";
+                }
             }
+        }
+
+        private static int BinarySearchLyricIndex(List<LyricEntry> lines, double effectiveTime)
+        {
+            int lo = 0;
+            int hi = lines.Count - 1;
+            int foundIdx = -1;
+            while (lo <= hi)
+            {
+                int mid = (lo + hi) >> 1;
+                if (lines[mid].TimeSec <= effectiveTime)
+                {
+                    foundIdx = mid;
+                    lo = mid + 1;
+                }
+                else
+                {
+                    hi = mid - 1;
+                }
+            }
+            return foundIdx;
         }
 
         private void EnsureLyricsForTrack(string rawTitle, string rawArtist, double durationSec, bool forceRefetch)
@@ -5896,6 +5974,8 @@ namespace MochiNotch
                 }
 
                 activeLyricsList.Clear();
+                activeRomaLyricsList.Clear();
+                lyricsSourceName = "";
                 lyricsIsFetching = true;
                 lyricsIsSynced = false;
                 lyricsIsInstrumental = false;
@@ -5903,13 +5983,14 @@ namespace MochiNotch
                 currentLyricIndex = -1;
                 prevLyricText = "";
                 currentLyricText = "";
+                currentOrigSubText = "";
                 nextLyricText = "";
                 myGen = ++lyricsRequestGen;
             }
 
             Thread fetchThread = new Thread(() =>
             {
-                CachedLyricsData fetched = FetchBestLyricsFromLrclib(rawTitle, rawArtist, durationSec);
+                CachedLyricsData fetched = FetchBestLyricsMultiSource(rawTitle, rawArtist, durationSec);
                 lock (lyricsLock)
                 {
                     if (lyricsCache.Count > 40)
@@ -5930,6 +6011,8 @@ namespace MochiNotch
         {
             lyricsIsFetching = false;
             activeLyricsList.Clear();
+            activeRomaLyricsList.Clear();
+            lyricsSourceName = (data != null && !string.IsNullOrEmpty(data.SourceName)) ? data.SourceName : "";
             if (data != null && data.IsInstrumental)
             {
                 lyricsIsInstrumental = true;
@@ -5940,29 +6023,359 @@ namespace MochiNotch
             if (data != null && data.Found && data.Lines != null && data.Lines.Count > 0)
             {
                 activeLyricsList.AddRange(data.Lines);
+                if (data.RomaLines != null && data.RomaLines.Count > 0)
+                    activeRomaLyricsList.AddRange(data.RomaLines);
                 lyricsIsSynced = data.IsSynced;
                 lyricsIsInstrumental = false;
                 lyricsNotFound = false;
             }
             else
             {
+                lyricsSourceName = "";
                 lyricsIsSynced = false;
                 lyricsIsInstrumental = false;
                 lyricsNotFound = true;
             }
         }
 
-        private static CachedLyricsData FetchBestLyricsFromLrclib(string rawTitle, string rawArtist, double durationSec)
+        private static bool ContainsJapaneseOrKorean(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                // Hiragana, Katakana, CJK Kanji, Hangul Jamo, Hangul Syllables
+                if ((c >= '\u3040' && c <= '\u30FF') ||
+                    (c >= '\u4E00' && c <= '\u9FFF') ||
+                    (c >= '\u3130' && c <= '\u318F') ||
+                    (c >= '\uAC00' && c <= '\uD7AF'))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool LyricsContainJapaneseOrKorean(List<LyricEntry> lines)
+        {
+            if (lines == null) return false;
+            for (int i = 0; i < lines.Count && i < 16; i++)
+            {
+                if (ContainsJapaneseOrKorean(lines[i].Text))
+                    return true;
+            }
+            return false;
+        }
+
+        private static CachedLyricsData FetchBestLyricsMultiSource(string rawTitle, string rawArtist, double durationSec)
+        {
+            EnableTls12();
+            string cleanTrack;
+            string cleanArtist;
+            string altTrackNoFeat;
+            CleanTrackAndArtistForLyrics(rawTitle, rawArtist, out cleanTrack, out cleanArtist, out altTrackNoFeat);
+
+            if (string.IsNullOrEmpty(cleanTrack))
+                return new CachedLyricsData { Found = false };
+
+            bool isAsianScriptQuery = ContainsJapaneseOrKorean(cleanTrack) ||
+                                      ContainsJapaneseOrKorean(cleanArtist) ||
+                                      ContainsJapaneseOrKorean(rawTitle) ||
+                                      ContainsJapaneseOrKorean(rawArtist);
+
+            CachedLyricsData bestPlainFallback = null;
+
+            // 1. If query contains Japanese / Korean script (J-Pop / K-Pop / Anime / Vocaloid), query NetEase FIRST
+            //    because NetEase has massive millisecond-synced J-Pop & K-Pop LRC + Romaji/Romanized lyrics (romalrc)!
+            if (isAsianScriptQuery)
+            {
+                CachedLyricsData neteaseRes = FetchLyricsFromNetEase(cleanTrack, cleanArtist, altTrackNoFeat, durationSec);
+                if (neteaseRes != null && neteaseRes.Found && neteaseRes.IsSynced)
+                    return neteaseRes;
+                if (neteaseRes != null && neteaseRes.Found && bestPlainFallback == null)
+                    bestPlainFallback = neteaseRes;
+            }
+
+            // 2. Query LRCLIB (fast global open-source LRC database)
+            CachedLyricsData lrcLibRes = FetchBestLyricsFromLrclib(cleanTrack, cleanArtist, altTrackNoFeat, durationSec);
+            if (lrcLibRes != null && lrcLibRes.Found && lrcLibRes.IsSynced)
+            {
+                // If LRCLIB returned Japanese/Korean lyrics (e.g. Spotify title was Romanized "YOASOBI - Idol" or "aespa - Supernova"),
+                // enrich with NetEase's Romanized sing-along lyrics (romalrc) if available!
+                if (!lrcLibRes.IsInstrumental && LyricsContainJapaneseOrKorean(lrcLibRes.Lines))
+                {
+                    CachedLyricsData neRoma = FetchLyricsFromNetEase(cleanTrack, cleanArtist, altTrackNoFeat, durationSec);
+                    if (neRoma != null && neRoma.RomaLines != null && neRoma.RomaLines.Count >= 2)
+                    {
+                        lrcLibRes.RomaLines = neRoma.RomaLines;
+                    }
+                }
+                return lrcLibRes;
+            }
+            if (lrcLibRes != null && lrcLibRes.Found && bestPlainFallback == null)
+                bestPlainFallback = lrcLibRes;
+
+            // 3. Query NetEase Cloud Music if not queried yet (catches English-titled J-Pop & K-Pop like "ILLIT - Magnetic", "LE SSERAFIM - CRAZY", "YOASOBI - Idol")
+            if (!isAsianScriptQuery)
+            {
+                CachedLyricsData neteaseRes = FetchLyricsFromNetEase(cleanTrack, cleanArtist, altTrackNoFeat, durationSec);
+                if (neteaseRes != null && neteaseRes.Found && neteaseRes.IsSynced)
+                    return neteaseRes;
+                if (neteaseRes != null && neteaseRes.Found && bestPlainFallback == null)
+                    bestPlainFallback = neteaseRes;
+            }
+
+            // 4. Query KuGou Music LRC API (third independent J-Pop / K-Pop / Anime / Global synced LRC catalog!)
+            CachedLyricsData kugouRes = FetchLyricsFromKuGou(cleanTrack, cleanArtist, altTrackNoFeat, durationSec);
+            if (kugouRes != null && kugouRes.Found && kugouRes.IsSynced)
+                return kugouRes;
+
+            if (bestPlainFallback != null)
+                return bestPlainFallback;
+
+            return new CachedLyricsData { Found = false };
+        }
+
+        private static int ScoreCandidateSong(string candTrack, string candArtist, double candDurSec, string cleanTrack, string cleanArtist, string altTrackNoFeat, double targetDurSec)
+        {
+            int score = 0;
+            if (!string.IsNullOrEmpty(candTrack))
+            {
+                string ct = candTrack.Trim();
+                if (string.Equals(ct, cleanTrack, StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrEmpty(altTrackNoFeat) && string.Equals(ct, altTrackNoFeat, StringComparison.OrdinalIgnoreCase)))
+                {
+                    score += 260;
+                }
+                else if (ct.IndexOf(cleanTrack, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         cleanTrack.IndexOf(ct, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    score += 145;
+                }
+
+                // Penalize live/cover/remix/inst variants if original query didn't ask for them
+                bool queryWantsLive = cleanTrack.IndexOf("live", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool queryWantsInst = cleanTrack.IndexOf("inst", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool queryWantsRemix = cleanTrack.IndexOf("remix", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (!queryWantsLive && ct.IndexOf("live", StringComparison.OrdinalIgnoreCase) >= 0) score -= 75;
+                if (!queryWantsInst && (ct.IndexOf("inst", StringComparison.OrdinalIgnoreCase) >= 0 || ct.IndexOf("off vocal", StringComparison.OrdinalIgnoreCase) >= 0)) score -= 180;
+                if (!queryWantsRemix && ct.IndexOf("remix", StringComparison.OrdinalIgnoreCase) >= 0) score -= 90;
+            }
+
+            if (!string.IsNullOrEmpty(cleanArtist) && !string.IsNullOrEmpty(candArtist))
+            {
+                if (candArtist.IndexOf(cleanArtist, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cleanArtist.IndexOf(candArtist, StringComparison.OrdinalIgnoreCase) >= 0)
+                    score += 240;
+                else
+                    score -= 85;
+            }
+
+            if (targetDurSec > 10.0 && candDurSec > 10.0)
+            {
+                double diff = Math.Abs(candDurSec - targetDurSec);
+                if (diff <= 3.5) score += 280;
+                else if (diff <= 10.0) score += 150;
+                else if (diff <= 22.0) score += 40;
+                else score -= 110;
+            }
+
+            return score;
+        }
+
+        private static CachedLyricsData FetchLyricsFromNetEase(string cleanTrack, string cleanArtist, string altTrackNoFeat, double durationSec)
+        {
+            try
+            {
+                List<string> queries = new List<string>(2);
+                if (!string.IsNullOrEmpty(cleanArtist))
+                    queries.Add(cleanArtist + " " + cleanTrack);
+                queries.Add(cleanTrack);
+
+                CachedLyricsData bestPlain = null;
+
+                for (int qIdx = 0; qIdx < queries.Count; qIdx++)
+                {
+                    string postBody = "s=" + Uri.EscapeDataString(queries[qIdx]) + "&type=1&offset=0&limit=6";
+                    string searchJson = HttpPostFormJson("https://music.163.com/api/search/get", postBody, "https://music.163.com/");
+                    if (string.IsNullOrEmpty(searchJson)) continue;
+
+                    List<string> songs = ExtractJsonArrayObjects(searchJson, "songs");
+                    if (songs.Count == 0) continue;
+
+                    // Sort candidate songs by relevance + duration match
+                    int bestSongScore = int.MinValue;
+                    List<KeyValuePair<int, long>> rankedIds = new List<KeyValuePair<int, long>>();
+
+                    for (int i = 0; i < songs.Count; i++)
+                    {
+                        string sObj = songs[i];
+                        long sid = ReadJsonLongField(sObj, "id");
+                        if (sid <= 0) continue;
+
+                        string sName = ReadJsonStringField(sObj, "name") ?? "";
+                        double sDurSec = ReadJsonDoubleField(sObj, "duration") / 1000.0;
+
+                        string sArtist = "";
+                        List<string> artistObjs = ExtractJsonArrayObjects(sObj, "artists");
+                        for (int a = 0; a < artistObjs.Count; a++)
+                        {
+                            string an = ReadJsonStringField(artistObjs[a], "name");
+                            if (!string.IsNullOrEmpty(an))
+                                sArtist = string.IsNullOrEmpty(sArtist) ? an : (sArtist + "/" + an);
+                        }
+
+                        int sc = ScoreCandidateSong(sName, sArtist, sDurSec, cleanTrack, cleanArtist, altTrackNoFeat, durationSec);
+                        rankedIds.Add(new KeyValuePair<int, long>(sc, sid));
+                        if (sc > bestSongScore) bestSongScore = sc;
+                    }
+
+                    rankedIds.Sort((a, b) => b.Key.CompareTo(a.Key));
+
+                    // Check top 3 highest-scoring songs on NetEase for synced LRC + romalrc
+                    for (int r = 0; r < rankedIds.Count && r < 3; r++)
+                    {
+                        if (rankedIds[r].Key < -60) continue;
+                        long songId = rankedIds[r].Value;
+                        string lyricUrl = "https://music.163.com/api/song/lyric?os=pc&id=" + songId + "&lv=-1&kv=-1&tv=-1&rv=-1";
+                        string lyricJson = HttpGetJsonWithHeaders(lyricUrl, "https://music.163.com/");
+                        if (string.IsNullOrEmpty(lyricJson)) continue;
+
+                        string lrcSub = ExtractJsonNamedObject(lyricJson, "lrc");
+                        string rawLrc = !string.IsNullOrEmpty(lrcSub) ? ReadJsonStringField(lrcSub, "lyric") : null;
+                        if (string.IsNullOrEmpty(rawLrc)) continue;
+
+                        string romaSub = ExtractJsonNamedObject(lyricJson, "romalrc");
+                        string rawRoma = !string.IsNullOrEmpty(romaSub) ? ReadJsonStringField(romaSub, "lyric") : null;
+                        List<LyricEntry> parsedRoma = !string.IsNullOrEmpty(rawRoma) ? ParseSyncedLrc(rawRoma) : new List<LyricEntry>();
+                        // Discard sparse/empty roma lists
+                        if (parsedRoma.Count < 2) parsedRoma.Clear();
+
+                        List<LyricEntry> parsedLrc = ParseSyncedLrc(rawLrc);
+                        if (parsedLrc.Count >= 2)
+                        {
+                            return new CachedLyricsData
+                            {
+                                Found = true,
+                                IsSynced = true,
+                                IsInstrumental = false,
+                                SourceName = "NetEase",
+                                Lines = parsedLrc,
+                                RomaLines = parsedRoma
+                            };
+                        }
+                        else if (bestPlain == null)
+                        {
+                            double estDur = (durationSec > 20.0) ? durationSec : 200.0;
+                            List<LyricEntry> plainLines = BuildEstimatedLinesFromPlainLyrics(rawLrc, estDur);
+                            if (plainLines.Count >= 2)
+                            {
+                                bestPlain = new CachedLyricsData
+                                {
+                                    Found = true,
+                                    IsSynced = false,
+                                    IsInstrumental = false,
+                                    SourceName = "NetEase",
+                                    Lines = plainLines
+                                };
+                            }
+                        }
+                    }
+                }
+
+                return bestPlain;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static CachedLyricsData FetchLyricsFromKuGou(string cleanTrack, string cleanArtist, string altTrackNoFeat, double durationSec)
+        {
+            try
+            {
+                string keyword = string.IsNullOrEmpty(cleanArtist) ? cleanTrack : (cleanArtist + " " + cleanTrack);
+                string searchUrl = "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=" +
+                                   Uri.EscapeDataString(keyword) + "&page=1&pagesize=5&showtype=1";
+                string searchJson = HttpGetJsonWithHeaders(searchUrl, null);
+                if (string.IsNullOrEmpty(searchJson)) return null;
+
+                List<string> infos = ExtractJsonArrayObjects(searchJson, "info");
+                if (infos.Count == 0) return null;
+
+                int bestScore = int.MinValue;
+                string bestHash = null;
+                int bestDurMs = 0;
+
+                for (int i = 0; i < infos.Count; i++)
+                {
+                    string item = infos[i];
+                    string sName = ReadJsonStringField(item, "songname") ?? "";
+                    string sSinger = ReadJsonStringField(item, "singername") ?? "";
+                    double sDur = ReadJsonDoubleField(item, "duration");
+                    string sHash = ReadJsonStringField(item, "hash");
+                    if (string.IsNullOrEmpty(sHash)) continue;
+
+                    int sc = ScoreCandidateSong(sName, sSinger, sDur, cleanTrack, cleanArtist, altTrackNoFeat, durationSec);
+                    if (sc > bestScore)
+                    {
+                        bestScore = sc;
+                        bestHash = sHash;
+                        bestDurMs = (int)Math.Round(Math.Max(1.0, sDur) * 1000.0);
+                    }
+                }
+
+                if (string.IsNullOrEmpty(bestHash) || bestScore < -60)
+                    return null;
+
+                string krcSearchUrl = "https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=&duration=" +
+                                      bestDurMs + "&hash=" + Uri.EscapeDataString(bestHash) + "&album_audio_id=";
+                string krcJson = HttpGetJsonWithHeaders(krcSearchUrl, null);
+                if (string.IsNullOrEmpty(krcJson)) return null;
+
+                List<string> cands = ExtractJsonArrayObjects(krcJson, "candidates");
+                if (cands.Count == 0) return null;
+
+                string candId = ReadJsonStringOrScalarField(cands[0], "id");
+                string accessKey = ReadJsonStringField(cands[0], "accesskey");
+                if (string.IsNullOrEmpty(candId) || string.IsNullOrEmpty(accessKey))
+                    return null;
+
+                string dlUrl = "https://lyrics.kugou.com/download?ver=1&client=pc&id=" + Uri.EscapeDataString(candId) +
+                               "&accesskey=" + Uri.EscapeDataString(accessKey) + "&fmt=lrc&charset=utf8";
+                string dlJson = HttpGetJsonWithHeaders(dlUrl, null);
+                if (string.IsNullOrEmpty(dlJson)) return null;
+
+                string b64Content = ReadJsonStringField(dlJson, "content");
+                if (string.IsNullOrEmpty(b64Content)) return null;
+
+                byte[] rawBytes = Convert.FromBase64String(b64Content);
+                string decodedLrc = Encoding.UTF8.GetString(rawBytes).TrimStart('\uFEFF');
+                List<LyricEntry> parsed = ParseSyncedLrc(decodedLrc);
+                if (parsed.Count >= 2)
+                {
+                    return new CachedLyricsData
+                    {
+                        Found = true,
+                        IsSynced = true,
+                        IsInstrumental = false,
+                        SourceName = "KuGou",
+                        Lines = parsed
+                    };
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        private static CachedLyricsData FetchBestLyricsFromLrclib(string cleanTrack, string cleanArtist, string altTrackNoFeat, double durationSec)
         {
             CachedLyricsData emptyResult = new CachedLyricsData { Found = false };
             try
             {
-                EnableTls12();
-                string cleanTrack;
-                string cleanArtist;
-                string altTrackNoFeat;
-                CleanTrackAndArtistForLyrics(rawTitle, rawArtist, out cleanTrack, out cleanArtist, out altTrackNoFeat);
-
                 if (string.IsNullOrEmpty(cleanTrack))
                     return emptyResult;
 
@@ -6007,34 +6420,7 @@ namespace MochiNotch
                         string syncedLrc = ReadJsonStringField(obj, "syncedLyrics");
                         string plainLrc = ReadJsonStringField(obj, "plainLyrics");
 
-                        int score = 0;
-                        if (!string.IsNullOrEmpty(candTrack))
-                        {
-                            if (string.Equals(candTrack.Trim(), cleanTrack, StringComparison.OrdinalIgnoreCase) ||
-                                string.Equals(candTrack.Trim(), altTrackNoFeat, StringComparison.OrdinalIgnoreCase))
-                                score += 260;
-                            else if (candTrack.IndexOf(cleanTrack, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                     cleanTrack.IndexOf(candTrack, StringComparison.OrdinalIgnoreCase) >= 0)
-                                score += 140;
-                        }
-
-                        if (!string.IsNullOrEmpty(cleanArtist) && !string.IsNullOrEmpty(candArtist))
-                        {
-                            if (candArtist.IndexOf(cleanArtist, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                cleanArtist.IndexOf(candArtist, StringComparison.OrdinalIgnoreCase) >= 0)
-                                score += 240;
-                            else
-                                score -= 90;
-                        }
-
-                        if (durationSec > 10.0 && candDur > 10.0)
-                        {
-                            double diff = Math.Abs(candDur - durationSec);
-                            if (diff <= 3.5) score += 280;
-                            else if (diff <= 10.0) score += 150;
-                            else if (diff <= 22.0) score += 40;
-                            else score -= 110;
-                        }
+                        int score = ScoreCandidateSong(candTrack, candArtist, candDur, cleanTrack, cleanArtist, altTrackNoFeat, durationSec);
 
                         if (!string.IsNullOrEmpty(syncedLrc))
                         {
@@ -6050,6 +6436,7 @@ namespace MochiNotch
                                         Found = true,
                                         IsSynced = true,
                                         IsInstrumental = false,
+                                        SourceName = "LRCLIB",
                                         Lines = parsed
                                     };
                                 }
@@ -6061,7 +6448,8 @@ namespace MochiNotch
                             {
                                 Found = true,
                                 IsSynced = true,
-                                IsInstrumental = true
+                                IsInstrumental = true,
+                                SourceName = "LRCLIB"
                             };
                         }
                         else if (!string.IsNullOrEmpty(plainLrc) && bestPlainFallback == null && score >= 120)
@@ -6075,6 +6463,7 @@ namespace MochiNotch
                                     Found = true,
                                     IsSynced = false,
                                     IsInstrumental = false,
+                                    SourceName = "LRCLIB",
                                     Lines = plainParsed
                                 };
                             }
@@ -6096,15 +6485,56 @@ namespace MochiNotch
 
         private static string HttpGetLrclibJson(string url)
         {
+            return HttpGetJsonWithHeaders(url, null);
+        }
+
+        private static string HttpGetJsonWithHeaders(string url, string referer)
+        {
             try
             {
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = "GET";
-                req.UserAgent = "MochiNotch-Windows/" + AppVersionString + " (https://github.com/jovan-rgb/mochi-notch)";
+                req.UserAgent = string.IsNullOrEmpty(referer)
+                    ? ("MochiNotch-Windows/" + AppVersionString + " (https://github.com/jovan-rgb/mochi-notch)")
+                    : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+                if (!string.IsNullOrEmpty(referer))
+                    req.Referer = referer;
                 req.Accept = "application/json";
-                req.Timeout = 9000;
-                req.ReadWriteTimeout = 9000;
+                req.Timeout = 7500;
+                req.ReadWriteTimeout = 7500;
 
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    return sr.ReadToEnd();
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string HttpPostFormJson(string url, string formBody, string referer)
+        {
+            try
+            {
+                byte[] bodyBytes = Encoding.UTF8.GetBytes(formBody ?? "");
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "POST";
+                req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+                if (!string.IsNullOrEmpty(referer))
+                    req.Referer = referer;
+                req.ContentType = "application/x-www-form-urlencoded";
+                req.ContentLength = bodyBytes.Length;
+                req.Accept = "application/json";
+                req.Timeout = 7500;
+                req.ReadWriteTimeout = 7500;
+
+                using (Stream reqStream = req.GetRequestStream())
+                {
+                    reqStream.Write(bodyBytes, 0, bodyBytes.Length);
+                }
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                 {
@@ -6140,18 +6570,21 @@ namespace MochiNotch
 
             // Strip YouTube / MV / Remaster noise tags in parentheses or brackets
             t = Regex.Replace(t,
-                @"[\(\[\{][^\)\]\}]*\b(official|lyric|lyrics|lirik|video|audio|mv|m\/v|visualizer|live|hd|4k|hq|remaster|remastered|karaoke|terjemahan|sub\s+indo|color\s+coded|explicit|clean|version|ver\.)\b[^\)\]\}]*[\)\]\}]",
+                @"[\(\[\{][^\)\]\}]*\b(official|lyric|lyrics|lirik|video|audio|mv|m\/v|visualizer|live|hd|4k|hq|remaster|remastered|karaoke|terjemahan|sub\s+indo|color\s+coded|performance|dance\s+practice|special\s+clip|explicit|clean|version|ver\.)\b[^\)\]\}]*[\)\]\}]",
                 "", RegexOptions.IgnoreCase);
             t = Regex.Replace(t, @"\s+[\|\-]\s+(official\s+.*|remastered.*|lyric\s+video.*|music\s+video.*)$", "", RegexOptions.IgnoreCase);
+            // Strip trailing unbracketed MV suffixes (e.g. "YOASOBI「アイドル」Official Music Video", "aespa 'Supernova' MV", "TWICE \"Strategy\" M/V")
+            t = Regex.Replace(t, @"(?:\s+|(?<=[\u300D\u300F\u3011'""\u201D\u2019]))(official\s+music\s+video|official\s+lyric\s+video|official\s+m\/v|official\s+mv|official\s+video|official\s+audio|music\s+video|performance\s+video|special\s+clip|dance\s+practice|lyric\s+video|m\/v|mv)\s*$", "", RegexOptions.IgnoreCase);
             t = Regex.Replace(t, @"\s+", " ").Trim();
 
-            // Ignore generic platform/player names as artist
+            // Ignore generic platform/player/label channel names as artist when artist can be extracted from title
             string[] platformNames =
             {
                 "youtube", "youtube music", "spotify", "spotify web", "soundcloud",
                 "chrome", "edge", "firefox", "brave", "opera", "vivaldi",
                 "vlc", "media player", "potplayer", "potplayermini64", "potplayermini",
-                "mpv", "foobar2000", "aimp", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64", "musicbee", "twitch", "netflix"
+                "mpv", "foobar2000", "aimp", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64", "musicbee", "twitch", "netflix",
+                "hybe labels", "smtown", "jyp entertainment", "yg entertainment", "starship", "1thek (원더케이)", "1thek", "stone music entertainment", "genie music"
             };
             for (int i = 0; i < platformNames.Length; i++)
             {
@@ -6168,30 +6601,69 @@ namespace MochiNotch
                 a = Regex.Replace(a, @"\s*-\s*Topic$", "", RegexOptions.IgnoreCase).Trim();
                 if (a.Length > 5 && a.EndsWith("VEVO", StringComparison.OrdinalIgnoreCase))
                     a = a.Substring(0, a.Length - 4).Trim();
-                a = Regex.Replace(a, @"\s+Official$", "", RegexOptions.IgnoreCase).Trim();
+                a = Regex.Replace(a, @"\s+Official(\s+Channel)?$", "", RegexOptions.IgnoreCase).Trim();
             }
 
-            // Split "Artist - Song Title" (standard on YouTube & local media files!)
-            string[] dashSeps = { " - ", " \u2013 ", " \u2014 " };
-            for (int i = 0; i < dashSeps.Length; i++)
+            // 1. J-Pop corner-bracket pattern: e.g. "YOASOBI「アイドル」" or "Mrs. GREEN APPLE『ライラック』"
+            Match jpCorner = Regex.Match(t, @"^([^\u300C\u300E\u3010]+?)\s*[\u300C\u300E]([^\u300D\u300F]+)[\u300D\u300F]\s*$");
+            // 2. J-Pop / Utaite / Vocaloid lenticular bracket pattern: e.g. "【Ado】唱"
+            Match jpUtaite = Regex.Match(t, @"^\u3010([^\u3011]+)\u3011\s*(.+)$");
+            // 3. K-Pop quoted MV pattern: e.g. "ILLIT (아일릿) 'Magnetic'" or "aespa 에스파 'Supernova'" or "Stray Kids \"Chk Chk Boom\""
+            Match kpQuoted = Regex.Match(t, @"^(.+?)\s+['""\u201C\u2018]([^'""\u201D\u2019]{1,80})['""\u201D\u2019]\s*$");
+
+            if (jpCorner.Success)
             {
-                int sep = t.IndexOf(dashSeps[i], StringComparison.Ordinal);
-                if (sep > 1 && sep < t.Length - dashSeps[i].Length - 1)
+                string extArt = jpCorner.Groups[1].Value.Trim();
+                string extTrk = jpCorner.Groups[2].Value.Trim();
+                if (!string.IsNullOrEmpty(extArt)) a = extArt;
+                t = extTrk;
+            }
+            else if (jpUtaite.Success)
+            {
+                string extArt = jpUtaite.Groups[1].Value.Trim();
+                string extTrk = jpUtaite.Groups[2].Value.Trim();
+                if (!string.IsNullOrEmpty(extArt) && string.IsNullOrEmpty(a)) a = extArt;
+                t = extTrk;
+            }
+            else if (kpQuoted.Success)
+            {
+                string extArt = Regex.Replace(kpQuoted.Groups[1].Value.Trim(), @"\s*\([^\)]+\)\s*$", "").Trim();
+                Match dualName = Regex.Match(extArt, @"^([A-Za-z0-9\.\-&! ]{2,}?)\s+[\uAC00-\uD7AF\u3130-\u318F ]+$");
+                if (dualName.Success)
+                    extArt = dualName.Groups[1].Value.Trim();
+                if (!string.IsNullOrEmpty(extArt)) a = extArt;
+                t = kpQuoted.Groups[2].Value.Trim();
+            }
+            else
+            {
+                // 4. Standard "Artist - Song Title"
+                string[] dashSeps = { " - ", " \u2013 ", " \u2014 " };
+                for (int i = 0; i < dashSeps.Length; i++)
                 {
-                    string left = t.Substring(0, sep).Trim();
-                    string right = t.Substring(sep + dashSeps[i].Length).Trim();
-                    if (string.IsNullOrEmpty(a))
+                    int sep = t.IndexOf(dashSeps[i], StringComparison.Ordinal);
+                    if (sep > 1 && sep < t.Length - dashSeps[i].Length - 1)
                     {
-                        a = left;
-                        t = right;
+                        string left = t.Substring(0, sep).Trim();
+                        string right = t.Substring(sep + dashSeps[i].Length).Trim();
+                        if (string.IsNullOrEmpty(a))
+                        {
+                            a = left;
+                            t = right;
+                        }
+                        else if (left.IndexOf(a, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 a.IndexOf(left, StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            t = right;
+                        }
+                        break;
                     }
-                    else if (left.IndexOf(a, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                             a.IndexOf(left, StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        t = right;
-                    }
-                    break;
                 }
+            }
+
+            // Clean dual-script artist like "米津玄師 Kenshi Yonezu" or "NewJeans (뉴진스)"
+            if (!string.IsNullOrEmpty(a))
+            {
+                a = Regex.Replace(a, @"\s*\([^\)]+\)\s*$", "").Trim();
             }
 
             t = t.Trim(' ', '"', '\'', '\u300C', '\u300D', '\u300E', '\u300F');
@@ -6233,6 +6705,7 @@ namespace MochiNotch
 
             Regex tagRx = new Regex(@"\[(\d{1,3}):(\d{2})(?:[\.:](\d{1,3}))?\]");
             Regex inlineWordTagRx = new Regex(@"<\d{1,3}:\d{2}(?:[\.:]\d{1,3})?>");
+            Regex creditLineRx = new Regex(@"^\s*(作词|作詞|作曲|编曲|編曲|制作人|製作人|混音|母带|母帶|录音|錄音|和声|和聲|吉他|贝斯|鼓|弦乐|监制|出品|词|曲|歌|プロデューサー|작사|작곡|편곡|lyrics\s+by|composed\s+by|arranged\s+by|produced\s+by)\s*[:：]", RegexOptions.IgnoreCase);
 
             string[] lines = rawLrc.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
             for (int i = 0; i < lines.Length; i++)
@@ -6247,6 +6720,10 @@ namespace MochiNotch
                 string lyricBody = line.Substring(lastTag.Index + lastTag.Length);
                 lyricBody = inlineWordTagRx.Replace(lyricBody, "");
                 lyricBody = StripBmpSafe(lyricBody).Trim();
+
+                // Skip header credit lines (e.g. "作词 : Ayase", "作曲 : KENZIE") that Asian LRC files place at 00:00..00:04
+                if (!string.IsNullOrEmpty(lyricBody) && creditLineRx.IsMatch(lyricBody))
+                    continue;
 
                 for (int m = 0; m < matches.Count; m++)
                 {
@@ -6368,9 +6845,12 @@ namespace MochiNotch
 
         private static int FindJsonFieldValueStart(string jsonObj, string fieldName)
         {
+            if (string.IsNullOrEmpty(jsonObj)) return -1;
             string needle = "\"" + fieldName + "\"";
             bool inStr = false;
             bool esc = false;
+            int braceDepth = 0;
+            int bracketDepth = 0;
 
             for (int i = 0; i <= jsonObj.Length - needle.Length; i++)
             {
@@ -6383,9 +6863,16 @@ namespace MochiNotch
                     continue;
                 }
 
+                if (c == '{') { braceDepth++; continue; }
+                if (c == '}') { braceDepth--; continue; }
+                if (c == '[') { bracketDepth++; continue; }
+                if (c == ']') { bracketDepth--; continue; }
+
                 if (c == '"')
                 {
-                    if (string.CompareOrdinal(jsonObj, i, needle, 0, needle.Length) == 0)
+                    // Match only top-level fields of jsonObj (depth 1) so nested sub-objects don't shadow top-level keys!
+                    if (braceDepth <= 1 && bracketDepth == 0 &&
+                        string.CompareOrdinal(jsonObj, i, needle, 0, needle.Length) == 0)
                     {
                         int k = i + needle.Length;
                         while (k < jsonObj.Length && char.IsWhiteSpace(jsonObj[k])) k++;
@@ -6400,6 +6887,130 @@ namespace MochiNotch
                 }
             }
             return -1;
+        }
+
+        private static int FindJsonAnyDepthFieldValueStart(string json, string fieldName)
+        {
+            if (string.IsNullOrEmpty(json)) return -1;
+            string needle = "\"" + fieldName + "\"";
+            bool inStr = false;
+            bool esc = false;
+
+            for (int i = 0; i <= json.Length - needle.Length; i++)
+            {
+                char c = json[i];
+                if (inStr)
+                {
+                    if (esc) esc = false;
+                    else if (c == '\\') esc = true;
+                    else if (c == '"') inStr = false;
+                    continue;
+                }
+
+                if (c == '"')
+                {
+                    if (string.CompareOrdinal(json, i, needle, 0, needle.Length) == 0)
+                    {
+                        int k = i + needle.Length;
+                        while (k < json.Length && char.IsWhiteSpace(json[k])) k++;
+                        if (k < json.Length && json[k] == ':')
+                        {
+                            k++;
+                            while (k < json.Length && char.IsWhiteSpace(json[k])) k++;
+                            return k;
+                        }
+                    }
+                    inStr = true;
+                }
+            }
+            return -1;
+        }
+
+        private static string ExtractJsonNamedObject(string json, string fieldName)
+        {
+            int pos = FindJsonAnyDepthFieldValueStart(json, fieldName);
+            if (pos < 0 || pos >= json.Length || json[pos] != '{')
+                return null;
+
+            int depth = 0;
+            bool inStr = false;
+            bool esc = false;
+            for (int i = pos; i < json.Length; i++)
+            {
+                char c = json[i];
+                if (inStr)
+                {
+                    if (esc) esc = false;
+                    else if (c == '\\') esc = true;
+                    else if (c == '"') inStr = false;
+                    continue;
+                }
+                if (c == '"') inStr = true;
+                else if (c == '{') depth++;
+                else if (c == '}')
+                {
+                    depth--;
+                    if (depth == 0)
+                        return json.Substring(pos, i - pos + 1);
+                }
+            }
+            return null;
+        }
+
+        private static List<string> ExtractJsonArrayObjects(string json, string arrayFieldName)
+        {
+            List<string> list = new List<string>();
+            int pos = FindJsonAnyDepthFieldValueStart(json, arrayFieldName);
+            if (pos < 0 || pos >= json.Length || json[pos] != '[')
+                return list;
+
+            int arrDepth = 0;
+            int braceDepth = 0;
+            int objStart = -1;
+            bool inStr = false;
+            bool esc = false;
+
+            for (int i = pos; i < json.Length; i++)
+            {
+                char c = json[i];
+                if (inStr)
+                {
+                    if (esc) esc = false;
+                    else if (c == '\\') esc = true;
+                    else if (c == '"') inStr = false;
+                    continue;
+                }
+
+                if (c == '"')
+                {
+                    inStr = true;
+                }
+                else if (c == '[' && braceDepth == 0)
+                {
+                    arrDepth++;
+                }
+                else if (c == ']' && braceDepth == 0)
+                {
+                    arrDepth--;
+                    if (arrDepth == 0) break;
+                }
+                else if (c == '{')
+                {
+                    if (arrDepth == 1 && braceDepth == 0)
+                        objStart = i;
+                    braceDepth++;
+                }
+                else if (c == '}')
+                {
+                    braceDepth--;
+                    if (arrDepth == 1 && braceDepth == 0 && objStart >= 0)
+                    {
+                        list.Add(json.Substring(objStart, i - objStart + 1));
+                        objStart = -1;
+                    }
+                }
+            }
+            return list;
         }
 
         private static string ReadJsonStringField(string jsonObj, string fieldName)
@@ -6469,6 +7080,32 @@ namespace MochiNotch
             if (double.TryParse(jsonObj.Substring(pos, end - pos), NumberStyles.Float, CultureInfo.InvariantCulture, out val))
                 return val;
             return 0.0;
+        }
+
+        private static long ReadJsonLongField(string jsonObj, string fieldName)
+        {
+            int pos = FindJsonFieldValueStart(jsonObj, fieldName);
+            if (pos < 0 || pos >= jsonObj.Length) return 0L;
+            int end = pos;
+            while (end < jsonObj.Length && (char.IsDigit(jsonObj[end]) || jsonObj[end] == '-'))
+                end++;
+            if (end == pos) return 0L;
+            long val;
+            if (long.TryParse(jsonObj.Substring(pos, end - pos), NumberStyles.Integer, CultureInfo.InvariantCulture, out val))
+                return val;
+            return 0L;
+        }
+
+        private static string ReadJsonStringOrScalarField(string jsonObj, string fieldName)
+        {
+            string asStr = ReadJsonStringField(jsonObj, fieldName);
+            if (asStr != null) return asStr;
+            int pos = FindJsonFieldValueStart(jsonObj, fieldName);
+            if (pos < 0 || pos >= jsonObj.Length) return null;
+            int end = pos;
+            while (end < jsonObj.Length && jsonObj[end] != ',' && jsonObj[end] != '}' && !char.IsWhiteSpace(jsonObj[end]))
+                end++;
+            return (end > pos) ? jsonObj.Substring(pos, end - pos) : null;
         }
 
         private static bool ReadJsonBoolField(string jsonObj, string fieldName)
