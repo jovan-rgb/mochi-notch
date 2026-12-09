@@ -19,9 +19,9 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
-[assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Now Playing, File Shelf & OTA Widget for Windows")]
+[assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.5.3.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
 
 namespace MochiNotch
 {
@@ -443,6 +443,20 @@ namespace MochiNotch
         }
     }
 
+    internal sealed class LyricEntry
+    {
+        public double TimeSec;
+        public string Text;
+    }
+
+    internal sealed class CachedLyricsData
+    {
+        public bool Found;
+        public bool IsSynced;
+        public bool IsInstrumental;
+        public List<LyricEntry> Lines = new List<LyricEntry>();
+    }
+
     internal static class Loc
     {
         public static readonly string[] LangCodes = { "ID", "EN", "JA", "KO" };
@@ -524,8 +538,13 @@ namespace MochiNotch
         private int themeIndex = 0;
         private readonly NotchTheme[] themes;
 
-        // Tabs: 0 = Musik & Mood, 1 = Drop File Sementara, 2 = Fokus Timer, 3 = Sistem PC
-        private int activeTab = 0;
+        // Tabs: 0 = Musik & Mood, 1 = Lirik Sinkron, 2 = Drop File Sementara, 3 = Fokus Timer, 4 = Sistem PC
+        private const int TabMusic = 0;
+        private const int TabLyrics = 1;
+        private const int TabFiles = 2;
+        private const int TabFocus = 3;
+        private const int TabSystem = 4;
+        private int activeTab = TabMusic;
 
         // Temporary File Drop Shelf ("Kantong File Sementara") + Live Incoming Drop Preview
         private readonly List<DroppedFileItem> droppedFiles = new List<DroppedFileItem>();
@@ -553,7 +572,7 @@ namespace MochiNotch
         private const string SettingsRegKey = @"Software\MochiNotch";
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.5.3";
+        public const string AppVersionString = "1.6.0";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -583,6 +602,38 @@ namespace MochiNotch
         private Type smtcManagerType = null;
         private Type winRtAsyncInfoType = null;
         private bool smtcInitTried = false;
+
+        // Time-Synced Lyrics Engine (LRCLIB + SMTC Timeline + Mini Notch Karaoke)
+        private readonly object timelineLock = new object();
+        private bool smtcHasTimeline = false;
+        private double smtcDurationSec = 0.0;
+        private double smtcAnchorPosSec = 0.0;
+        private DateTime smtcAnchorUtc = DateTime.UtcNow;
+        private bool smtcIsPlayingState = false;
+        private double lastRawSmtcPosSec = -1.0;
+        private double fallbackTrackPosSec = 0.0;
+        private DateTime fallbackLastUtc = DateTime.UtcNow;
+        private string timelineTrackKey = "";
+        private double lyricOffsetSec = 0.0;
+
+        private readonly object lyricsLock = new object();
+        private readonly Dictionary<string, CachedLyricsData> lyricsCache = new Dictionary<string, CachedLyricsData>(StringComparer.OrdinalIgnoreCase);
+        private List<LyricEntry> activeLyricsList = new List<LyricEntry>();
+        private string lyricsCurrentKey = "";
+        private volatile bool lyricsIsFetching = false;
+        private volatile bool lyricsIsSynced = false;
+        private volatile bool lyricsIsInstrumental = false;
+        private volatile bool lyricsNotFound = false;
+        private int lyricsRequestGen = 0;
+        private int currentLyricIndex = -1;
+        private string prevLyricText = "";
+        private string currentLyricText = "";
+        private string nextLyricText = "";
+        private float lyricSlideAnim = 1f;
+        private float lyricMarqueeTimer = 0f;
+        private double liveDisplayPosSec = 0.0;
+        private double liveDisplayDurSec = 0.0;
+        private bool showCompactLyrics = true;
 
         // Cute Pet animation states
         private float animTime = 0f;
@@ -969,6 +1020,10 @@ namespace MochiNotch
                         if (fsHideVal != null)
                             autoHideOnFullscreen = (Convert.ToInt32(fsHideVal) != 0);
 
+                        object miniLyrVal = key.GetValue("ShowCompactLyrics");
+                        if (miniLyrVal != null)
+                            showCompactLyrics = (Convert.ToInt32(miniLyrVal) != 0);
+
                         object offVal = key.GetValue("HorizontalOffset");
                         if (offVal != null)
                             horizontalOffset = Convert.ToInt32(offVal);
@@ -1021,6 +1076,7 @@ namespace MochiNotch
                         key.SetValue("Mascot", mascotIndex, RegistryValueKind.DWord);
                         key.SetValue("AutoHideMode", browserHideMode, RegistryValueKind.DWord);
                         key.SetValue("AutoHideFullscreen", autoHideOnFullscreen ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("ShowCompactLyrics", showCompactLyrics ? 1 : 0, RegistryValueKind.DWord);
                         key.SetValue("HorizontalOffset", horizontalOffset, RegistryValueKind.DWord);
                         key.SetValue("ScreenIndex", screenIndex, RegistryValueKind.DWord);
                         key.SetValue("AffectionLevel", affectionLevel, RegistryValueKind.DWord);
@@ -1158,6 +1214,20 @@ namespace MochiNotch
             }
             menu.Items.Add(themeMenu);
 
+            ToolStripMenuItem miniLyricItem = new ToolStripMenuItem(L(
+                "♫ Tampilkan Lirik Sinkron di Notch Mini",
+                "♫ Show Synced Lyrics on Compact Notch",
+                "♫ ミニノッチに同期歌詞を表示",
+                "♫ 미니 노치에 싱크 가사 표시"));
+            miniLyricItem.Checked = showCompactLyrics;
+            miniLyricItem.Click += (s, e) =>
+            {
+                showCompactLyrics = !showCompactLyrics;
+                miniLyricItem.Checked = showCompactLyrics;
+                SaveUserSettings();
+            };
+            menu.Items.Add(miniLyricItem);
+
             ToolStripMenuItem browserMenu = new ToolStripMenuItem(L(
                 "• Auto-Hide Saat Banyak Tab (Semua Aplikasi)",
                 "• Auto-Hide on Many Tabs (All Apps)",
@@ -1261,7 +1331,7 @@ namespace MochiNotch
                 isHiddenToTray = false;
                 Show();
                 isExpanded = true;
-                activeTab = 3;
+                activeTab = TabSystem;
                 if (otaUpdateAvailable)
                     StartOtaDownloadAndApply();
                 else
@@ -1636,7 +1706,7 @@ namespace MochiNotch
             if (paths == null || paths.Length == 0) return;
             int added = AddDroppedFiles(paths);
             isExpanded = true;
-            activeTab = 1;
+            activeTab = TabFiles;
             happyTimer = 1.6f;
             TriggerPetBounce(0.38f);
             SpawnHearts(7);
@@ -1664,7 +1734,7 @@ namespace MochiNotch
                     isDragOverShelf = true;
                     isBrowserPeekAwake = true;
                     isExpanded = true;
-                    activeTab = 1;
+                    activeTab = TabFiles;
                     TriggerPetBounce(0.28f);
                     PopulateIncomingDropPreview(previewPaths);
                 }
@@ -1689,7 +1759,7 @@ namespace MochiNotch
                     {
                         isDragOverShelf = true;
                         isExpanded = true;
-                        activeTab = 1;
+                        activeTab = TabFiles;
                         string[] paths = ExtractDropPathsFromDataObject(drgevent.Data);
                         if (paths != null && paths.Length > 0 && incomingPreviewItems.Count == 0)
                             PopulateIncomingDropPreview(paths);
@@ -1730,7 +1800,7 @@ namespace MochiNotch
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
-            if (isExpanded && activeTab == 1 && droppedFiles.Count > 4)
+            if (isExpanded && activeTab == TabFiles && droppedFiles.Count > 4)
             {
                 int totalRows = (droppedFiles.Count + 1) / 2;
                 int maxRow = Math.Max(0, totalRows - 2);
@@ -1934,26 +2004,81 @@ namespace MochiNotch
                     autoExpandedByDragApproach = false;
                     isDragOverShelf = false;
                     ClearIncomingDropPreview();
-                    activeTab = 0;
+                    activeTab = TabMusic;
                     break;
                 case "tab_1":
                     autoExpandedByDragApproach = false;
                     isDragOverShelf = false;
                     ClearIncomingDropPreview();
-                    activeTab = 1;
+                    activeTab = TabLyrics;
                     break;
                 case "tab_2":
                     autoExpandedByDragApproach = false;
                     isDragOverShelf = false;
                     ClearIncomingDropPreview();
-                    activeTab = 2;
+                    activeTab = TabFiles;
                     break;
                 case "tab_3":
                     autoExpandedByDragApproach = false;
                     isDragOverShelf = false;
                     ClearIncomingDropPreview();
-                    activeTab = 3;
+                    activeTab = TabFocus;
+                    break;
+                case "tab_4":
+                    autoExpandedByDragApproach = false;
+                    isDragOverShelf = false;
+                    ClearIncomingDropPreview();
+                    activeTab = TabSystem;
                     SampleSystemStats();
+                    break;
+                case "goto_lyrics":
+                    activeTab = TabLyrics;
+                    TriggerPetBounce(0.18f);
+                    break;
+                case "lyric_minus":
+                    lyricOffsetSec = Math.Max(-30.0, Math.Round((lyricOffsetSec - 0.5) * 10.0) / 10.0);
+                    SetSpeech(L(
+                        "Sinkron lirik digeser " + FormatSignedOffset(lyricOffsetSec) + " (lebih lambat)~ ♫",
+                        "Lyric sync shifted " + FormatSignedOffset(lyricOffsetSec) + " (later)~ ♫",
+                        "歌詞タイミングを " + FormatSignedOffset(lyricOffsetSec) + " に調整したよ~ ♫",
+                        "가사 싱크를 " + FormatSignedOffset(lyricOffsetSec) + " 로 조절했어요~ ♫"));
+                    break;
+                case "lyric_plus":
+                    lyricOffsetSec = Math.Min(30.0, Math.Round((lyricOffsetSec + 0.5) * 10.0) / 10.0);
+                    SetSpeech(L(
+                        "Sinkron lirik digeser " + FormatSignedOffset(lyricOffsetSec) + " (lebih cepat)~ ♫",
+                        "Lyric sync shifted " + FormatSignedOffset(lyricOffsetSec) + " (earlier)~ ♫",
+                        "歌詞タイミングを " + FormatSignedOffset(lyricOffsetSec) + " に調整したよ~ ♫",
+                        "가사 싱크를 " + FormatSignedOffset(lyricOffsetSec) + " 로 조절했어요~ ♫"));
+                    break;
+                case "lyric_reset":
+                    lyricOffsetSec = 0.0;
+                    SetSpeech(L(
+                        "Offset waktu lirik di-reset ke 0.0s~ ♪",
+                        "Lyric timing offset reset to 0.0s~ ♪",
+                        "歌詞タイミングを 0.0s にリセットしたよ~ ♪",
+                        "가사 싱크 오프셋을 0.0s로 초기화했어요~ ♪"));
+                    break;
+                case "lyric_mini_toggle":
+                    showCompactLyrics = !showCompactLyrics;
+                    SaveUserSettings();
+                    RebuildContextMenu();
+                    SetSpeech(showCompactLyrics
+                        ? L("Lirik jalan di Notch Mini diaktifkan~ ♫", "Compact Notch live lyrics enabled~ ♫", "ミニノッチ歌詞表示をオンにしたよ~ ♫", "미니 노치 가사 표시 켜짐~ ♫")
+                        : L("Lirik di Notch Mini dimatikan~ ♪", "Compact Notch live lyrics disabled~ ♪", "ミニノッチ歌詞表示をオフにしたよ~ ♪", "미니 노치 가사 표시 꺼짐~ ♪"));
+                    break;
+                case "lyric_retry":
+                    if (!string.IsNullOrEmpty(nowPlayingTitle))
+                    {
+                        double dSec;
+                        GetCurrentPlaybackPositionSec(out dSec);
+                        EnsureLyricsForTrack(nowPlayingTitle, nowPlayingArtist, dSec, true);
+                        SetSpeech(L(
+                            "Mencari ulang lirik lagu ini... ♫",
+                            "Searching lyrics again for this track... ♫",
+                            "この曲の歌詞を再検索中... ♫",
+                            "이 곡의 가사를 다시 검색 중... ♫"));
+                    }
                     break;
                 case "shelf_add":
                     OpenAddFilesDialog();
@@ -2433,10 +2558,10 @@ namespace MochiNotch
                     isBrowserPeekAwake = true;
 
                     // Immediately expand open to the Drop File tab so the full 456x232 notch catches the dragged file/folder!
-                    if (!isExpanded || activeTab != 1)
+                    if (!isExpanded || activeTab != TabFiles)
                     {
                         isExpanded = true;
-                        activeTab = 1;
+                        activeTab = TabFiles;
                         autoExpandedByDragApproach = true;
                         TriggerPetBounce(0.24f);
                     }
@@ -2616,7 +2741,11 @@ namespace MochiNotch
             }
             else
             {
-                targetW = (pomoRunning || droppedFiles.Count > 0) ? Px(264) : Px(236);
+                bool miniLyricActive = HasActiveCompactMiniLyric();
+                if (miniLyricActive && !pomoRunning)
+                    targetW = Px(372);
+                else
+                    targetW = (pomoRunning || droppedFiles.Count > 0) ? Px(264) : Px(236);
                 targetH = Px(38);
             }
 
@@ -2675,6 +2804,9 @@ namespace MochiNotch
             if (smoothAudioLevel > 0.02f)
                 vinylAngle = (vinylAngle + dt * 95f * Math.Min(1f, smoothAudioLevel * 1.35f)) % 360f;
 
+            // Update real-time synced lyric line & smooth karaoke slide animation
+            UpdateActiveSyncedLyricFrame(dt);
+
             // Update particles
             for (int i = particles.Count - 1; i >= 0; i--)
             {
@@ -2718,7 +2850,7 @@ namespace MochiNotch
                     {
                         pomoRunning = false;
                         isExpanded = true;
-                        activeTab = 2;
+                        activeTab = TabFocus;
                         happyTimer = 3.0f;
                         TriggerPetBounce(0.5f);
                         SpawnHearts(14);
@@ -2987,6 +3119,52 @@ namespace MochiNotch
                         }
                     }
                 }
+                else if (HasActiveCompactMiniLyric() && w > Px(295))
+                {
+                    // Live Synced Mini-Lyric Bar on Compact Notch + Dancing Equalizer on Right!
+                    float eqRight = right - Px(14);
+                    DrawMiniEqualizer(g, eqRight - Px(24), midY, Px(22), Px(13), th.Accent, alphaFactor);
+
+                    float pillLeft = tx + ts.Width + Px(8);
+                    float pillRight = eqRight - Px(30);
+                    float pillW = Math.Max(Px(60), pillRight - pillLeft);
+                    RectangleF pill = new RectangleF(pillLeft, midY - Px(10.5f), pillW, Px(21));
+
+                    using (GraphicsPath pp = BuildRoundRect(pill, Px(10)))
+                    using (SolidBrush pb = new SolidBrush(WithAlpha(th.AccentSoft, alphaFactor * 0.85f)))
+                    {
+                        g.FillPath(pb, pp);
+                    }
+
+                    float ease = 1f - (float)Math.Pow(1f - Math.Max(0f, Math.Min(1f, lyricSlideAnim)), 3.0);
+                    float yOff = (1f - ease) * Px(6.5f);
+                    float lineAlpha = alphaFactor * (0.35f + 0.65f * ease);
+                    string miniLine = "♫ " + currentLyricText;
+
+                    RectangleF clipBox = new RectangleF(pill.X + Px(7), pill.Y, pill.Width - Px(14), pill.Height);
+                    Region prevClip = g.Clip;
+                    g.SetClip(clipBox, CombineMode.Intersect);
+                    using (Font lf = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
+                    using (SolidBrush lb = new SolidBrush(WithAlpha(th.Accent, lineAlpha)))
+                    {
+                        SizeF ls = g.MeasureString(miniLine, lf);
+                        float ly = pill.Y + (pill.Height - ls.Height) * 0.5f + yOff;
+                        if (ls.Width <= clipBox.Width + Px(2))
+                        {
+                            float lx = clipBox.X + (clipBox.Width - ls.Width) * 0.5f;
+                            g.DrawString(miniLine, lf, lb, lx, ly);
+                        }
+                        else
+                        {
+                            float scrollWait = Math.Max(0f, lyricMarqueeTimer - 0.85f);
+                            string loopStr = miniLine + "     •     ";
+                            float unitW = Math.Max(Px(40), g.MeasureString(loopStr, lf).Width);
+                            float scrollX = (scrollWait * Px(28f)) % unitW;
+                            g.DrawString(loopStr + miniLine, lf, lb, clipBox.X - scrollX, ly);
+                        }
+                    }
+                    g.Clip = prevClip;
+                }
                 else if (droppedFiles.Count > 0)
                 {
                     // Temporary dropped files badge on compact notch!
@@ -3115,22 +3293,23 @@ namespace MochiNotch
                     DrawDangoVector(g, sx, sy, Px(7.5f), alpha);
             }
 
-            // --- TAB BAR (4 Cute Localized Tabs) ---
+            // --- TAB BAR (5 Cute Localized Tabs: Music, Synced Lyrics, File Drop, Focus, System) ---
             float tabY = Px(84);
             float tabH = Px(26);
             string fileTabTitle = droppedFiles.Count > 0
                 ? L("• File (" + droppedFiles.Count + ")", "• Files (" + droppedFiles.Count + ")", "• ファイル(" + droppedFiles.Count + ")", "• 파일 (" + droppedFiles.Count + ")")
-                : L("• Drop File", "• File Drop", "• ファイル", "• 파일 드롭");
+                : L("• Drop File", "• File Drop", "• ファイル", "• 파일");
             string[] tabTitles =
             {
                 L("♪ Musik", "♪ Music", "♪ 音楽", "♪ 음악"),
+                L("♫ Lirik", "♫ Lyrics", "♫ 歌詞", "♫ 가사"),
                 fileTabTitle,
                 L("♥ Fokus", "♥ Focus", "♥ 集中", "♥ 집중"),
                 L("• Sistem", "• System", "• システム", "• 시스템")
             };
-            float tabGap = Px(5);
-            float tabW = (innerW - tabGap * 3f) / 4f;
-            for (int i = 0; i < 4; i++)
+            float tabGap = Px(4);
+            float tabW = (innerW - tabGap * 4f) / 5f;
+            for (int i = 0; i < 5; i++)
             {
                 RectangleF tr = new RectangleF(left + i * (tabW + tabGap), tabY, tabW, tabH);
                 string tid = "tab_" + i;
@@ -3142,7 +3321,7 @@ namespace MochiNotch
                 using (SolidBrush tb = new SolidBrush(WithAlpha(
                     isSel ? th.Accent : (isHov ? th.CardHover : th.CardBg),
                     isSel ? alpha * 0.92f : alpha)))
-                using (Font tf = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font tf = new Font("Segoe UI", 7.8f, FontStyle.Bold, GraphicsUnit.Point))
                 using (SolidBrush txtB = new SolidBrush(WithAlpha(
                     isSel ? Color.FromArgb(24, 16, 28) : th.TextPrimary, alpha)))
                 {
@@ -3154,14 +3333,263 @@ namespace MochiNotch
 
             // --- ACTIVE TAB CONTENT AREA ---
             RectangleF contentRect = new RectangleF(left, Px(117), innerW, Px(99));
-            if (activeTab == 0)
+            if (activeTab == TabMusic)
                 DrawMusicAndSnacksTab(g, th, contentRect, alpha);
-            else if (activeTab == 1)
+            else if (activeTab == TabLyrics)
+                DrawLyricsTab(g, th, contentRect, alpha);
+            else if (activeTab == TabFiles)
                 DrawFileShelfTab(g, th, contentRect, alpha);
-            else if (activeTab == 2)
+            else if (activeTab == TabFocus)
                 DrawPomodoroTab(g, th, contentRect, alpha);
             else
                 DrawSystemStatsTab(g, th, contentRect, alpha);
+        }
+
+        private void DrawLyricsTab(Graphics g, NotchTheme th, RectangleF area, float alpha)
+        {
+            // Top Toolbar: Song clock + Sync status + Offset (-0.5s / +0.5s) + Compact Mini-Lyric toggle + Retry
+            float barH = Px(21);
+            float curRight = area.Right;
+            float gap = Px(3.5f);
+
+            RectangleF retryR = new RectangleF(curRight - Px(22), area.Y, Px(22), barH);
+            hitZones.Add(new HitZone("lyric_retry", retryR));
+            DrawActionButton(g, th, retryR, "↻", hoveredZoneId == "lyric_retry", false, alpha, 8.0f);
+            curRight = retryR.X - gap;
+
+            string miniLabel = showCompactLyrics
+                ? L("Mini: ON", "Mini: ON", "ミニ:ON", "미니:ON")
+                : L("Mini: OFF", "Mini: OFF", "ミニ:OFF", "미니:OFF");
+            RectangleF miniR = new RectangleF(curRight - Px(54), area.Y, Px(54), barH);
+            hitZones.Add(new HitZone("lyric_mini_toggle", miniR));
+            DrawActionButton(g, th, miniR, miniLabel, hoveredZoneId == "lyric_mini_toggle", showCompactLyrics, alpha, 7.0f);
+            curRight = miniR.X - gap;
+
+            RectangleF plusR = new RectangleF(curRight - Px(33), area.Y, Px(33), barH);
+            hitZones.Add(new HitZone("lyric_plus", plusR));
+            DrawActionButton(g, th, plusR, "+0.5s", hoveredZoneId == "lyric_plus", false, alpha, 6.9f);
+            curRight = plusR.X - gap;
+
+            RectangleF minusR = new RectangleF(curRight - Px(33), area.Y, Px(33), barH);
+            hitZones.Add(new HitZone("lyric_minus", minusR));
+            DrawActionButton(g, th, minusR, "-0.5s", hoveredZoneId == "lyric_minus", false, alpha, 6.9f);
+            curRight = minusR.X - gap;
+
+            if (Math.Abs(lyricOffsetSec) >= 0.05)
+            {
+                string offTxt = FormatSignedOffset(lyricOffsetSec);
+                RectangleF offR = new RectangleF(curRight - Px(38), area.Y, Px(38), barH);
+                hitZones.Add(new HitZone("lyric_reset", offR));
+                DrawActionButton(g, th, offR, offTxt, hoveredZoneId == "lyric_reset", true, alpha, 6.9f);
+                curRight = offR.X - gap;
+            }
+
+            // Left status header: Track time + title
+            string curTitle = nowPlayingTitle;
+            string headerInfo;
+            if (string.IsNullOrEmpty(curTitle))
+            {
+                headerInfo = L("♫ Lirik Sinkron Otomatis", "♫ Auto-Synced Lyrics", "♫ 自動同期歌詞", "♫ 자동 싱크 가사");
+            }
+            else
+            {
+                string timeBadge = FormatMmSs(liveDisplayPosSec);
+                if (liveDisplayDurSec > 1.0)
+                    timeBadge += "/" + FormatMmSs(liveDisplayDurSec);
+                headerInfo = "♫ " + timeBadge + " • " + curTitle;
+            }
+
+            float hdrMaxW = Math.Max(Px(50), curRight - area.X - Px(4));
+            using (Font hf = new Font("Segoe UI", 7.6f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush hb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
+            {
+                StringFormat hFmt = new StringFormat
+                {
+                    LineAlignment = StringAlignment.Center,
+                    Trimming = StringTrimming.EllipsisCharacter,
+                    FormatFlags = StringFormatFlags.NoWrap
+                };
+                g.DrawString(headerInfo, hf, hb, new RectangleF(area.X + Px(2), area.Y, hdrMaxW, barH), hFmt);
+            }
+
+            // Main Karaoke Stage Card
+            RectangleF stage = new RectangleF(area.X, area.Y + Px(25), area.Width, area.Height - Px(25));
+            using (GraphicsPath sp = BuildRoundRect(stage, Px(14)))
+            using (SolidBrush sb = new SolidBrush(WithAlpha(th.CardBg, alpha)))
+            using (Pen borderP = new Pen(WithAlpha(th.Accent, alpha * 0.25f), Px(1f)))
+            {
+                g.FillPath(sb, sp);
+                g.DrawPath(borderP, sp);
+            }
+
+            int totalLines;
+            lock (lyricsLock)
+            {
+                totalLines = activeLyricsList.Count;
+            }
+
+            StringFormat centerFmt = new StringFormat
+            {
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center,
+                Trimming = StringTrimming.EllipsisCharacter,
+                FormatFlags = StringFormatFlags.NoWrap
+            };
+
+            if (string.IsNullOrEmpty(curTitle))
+            {
+                using (Font mf = new Font("Segoe UI", 8.4f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font sf = new Font("Segoe UI", 7.3f, FontStyle.Regular, GraphicsUnit.Point))
+                using (SolidBrush mb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+                using (SolidBrush subB = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
+                {
+                    g.DrawString(L(
+                        "Putar lagu di Spotify, YouTube, atau Browser~ ♫",
+                        "Play a song on Spotify, YouTube, or Browser~ ♫",
+                        "SpotifyやYouTubeで曲を再生してね~ ♫",
+                        "Spotify나 YouTube에서 음악을 재생해 보세요~ ♫"),
+                        mf, mb, new RectangleF(stage.X + Px(10), stage.Y + Px(14), stage.Width - Px(20), Px(22)), centerFmt);
+                    g.DrawString(L(
+                        "Lirik akan otomatis dicari & bergerak sinkron mengikuti lagu ♥",
+                        "Lyrics will automatically load & sync in real-time with your song ♥",
+                        "歌詞を自動取得して曲に合わせてリアルタイム同期するよ ♥",
+                        "가사를 자동으로 찾아 노래에 맞춰 실시간으로 보여줄게요 ♥"),
+                        sf, subB, new RectangleF(stage.X + Px(10), stage.Y + Px(38), stage.Width - Px(20), Px(20)), centerFmt);
+                }
+                return;
+            }
+
+            if (lyricsIsFetching)
+            {
+                string dots = new string('.', 1 + ((int)(animTime * 3.5f) % 3));
+                using (Font mf = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point))
+                using (SolidBrush mb = new SolidBrush(WithAlpha(th.Accent, alpha)))
+                {
+                    g.DrawString(L(
+                        "♫ Mencari lirik sinkron" + dots,
+                        "♫ Searching synced lyrics" + dots,
+                        "♫ 同期歌詞を検索中" + dots,
+                        "♫ 싱크 가사 검색 중" + dots),
+                        mf, mb, stage, centerFmt);
+                }
+                return;
+            }
+
+            if (lyricsIsInstrumental)
+            {
+                using (Font mf = new Font("Segoe UI", 8.6f, FontStyle.Bold, GraphicsUnit.Point))
+                using (SolidBrush mb = new SolidBrush(WithAlpha(th.Accent, alpha)))
+                {
+                    g.DrawString(L(
+                        "♪ Lagu Instrumental (Tanpa Vokal) ♪",
+                        "♪ Instrumental Track (No Vocals) ♪",
+                        "♪ インストゥルメンタル曲 (歌詞なし) ♪",
+                        "♪ 연주곡 (가사 없음) ♪"),
+                        mf, mb, stage, centerFmt);
+                }
+                return;
+            }
+
+            if (lyricsNotFound || totalLines == 0)
+            {
+                using (Font mf = new Font("Segoe UI", 8.2f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font sf = new Font("Segoe UI", 7.2f, FontStyle.Regular, GraphicsUnit.Point))
+                using (SolidBrush mb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+                using (SolidBrush subB = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
+                {
+                    g.DrawString(L(
+                        "Lirik belum ditemukan untuk judul ini~",
+                        "Synced lyrics not found for this title~",
+                        "この曲の歌詞が見つからなかったよ~",
+                        "이 곡의 가사를 아직 찾지 못했어요~"),
+                        mf, mb, new RectangleF(stage.X + Px(10), stage.Y + Px(15), stage.Width - Px(20), Px(20)), centerFmt);
+                    g.DrawString(L(
+                        "Klik tombol ↻ di kanan atas untuk coba cari ulang ♪",
+                        "Click ↻ at top-right to retry searching ♪",
+                        "右上の ↻ ボタンで再検索できるよ ♪",
+                        "오른쪽 위 ↻ 버튼으로 다시 검색해 보세요 ♪"),
+                        sf, subB, new RectangleF(stage.X + Px(10), stage.Y + Px(38), stage.Width - Px(20), Px(18)), centerFmt);
+                }
+                return;
+            }
+
+            // 3-Line Smooth Karaoke Stage (Previous Line / Highlighted Active Line / Upcoming Next Line)
+            float easeSlide = 1f - (float)Math.Pow(1f - Math.Max(0f, Math.Min(1f, lyricSlideAnim)), 3.0);
+            float slideOffsetPx = (1f - easeSlide) * Px(9f);
+
+            Region oldStageClip = g.Clip;
+            g.SetClip(stage, CombineMode.Intersect);
+
+            // Subtle glowing highlight pill behind the active center lyric line
+            RectangleF activePill = new RectangleF(stage.X + Px(8), stage.Y + Px(24), stage.Width - Px(16), Px(26));
+            using (GraphicsPath ap = BuildRoundRect(activePill, Px(10)))
+            using (SolidBrush ab = new SolidBrush(WithAlpha(th.AccentSoft, alpha * 0.55f)))
+            {
+                g.FillPath(ab, ap);
+            }
+
+            float innerPadX = stage.X + Px(14);
+            float innerPadW = stage.Width - Px(28);
+
+            // 1. Previous lyric line (top, softly faded)
+            if (!string.IsNullOrEmpty(prevLyricText))
+            {
+                using (Font pf = new Font("Segoe UI", 7.4f, FontStyle.Regular, GraphicsUnit.Point))
+                using (SolidBrush pb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * 0.44f)))
+                {
+                    RectangleF prevR = new RectangleF(innerPadX, stage.Y + Px(4) + slideOffsetPx * 0.5f, innerPadW, Px(18));
+                    g.DrawString(prevLyricText, pf, pb, prevR, centerFmt);
+                }
+            }
+
+            // 2. Active synced lyric line (center, bold glowing accent/primary, auto-scrolls if extra long!)
+            string activeDisp = string.IsNullOrEmpty(currentLyricText) ? "♪ • • • ♪" : currentLyricText;
+            RectangleF curClip = new RectangleF(innerPadX, stage.Y + Px(24), innerPadW, Px(26));
+            Region midClipSave = g.Clip;
+            g.SetClip(curClip, CombineMode.Intersect);
+            using (Font cf = new Font("Segoe UI", 9.3f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush cb = new SolidBrush(WithAlpha(th.Accent, alpha * (0.45f + 0.55f * easeSlide))))
+            {
+                SizeF cs = g.MeasureString(activeDisp, cf);
+                float cy = curClip.Y + (curClip.Height - cs.Height) * 0.5f + slideOffsetPx;
+                if (cs.Width <= curClip.Width + Px(2))
+                {
+                    float cxLine = curClip.X + (curClip.Width - cs.Width) * 0.5f;
+                    g.DrawString(activeDisp, cf, cb, cxLine, cy);
+                }
+                else
+                {
+                    float waitSec = Math.Max(0f, lyricMarqueeTimer - 0.90f);
+                    string loopUnit = activeDisp + "      •      ";
+                    float unitW = Math.Max(Px(50), g.MeasureString(loopUnit, cf).Width);
+                    float scrollOff = (waitSec * Px(30f)) % unitW;
+                    g.DrawString(loopUnit + activeDisp, cf, cb, curClip.X - scrollOff, cy);
+                }
+            }
+            g.Clip = midClipSave;
+
+            // 3. Upcoming next lyric line (bottom, preview)
+            if (!string.IsNullOrEmpty(nextLyricText))
+            {
+                using (Font nf = new Font("Segoe UI", 7.6f, FontStyle.Regular, GraphicsUnit.Point))
+                using (SolidBrush nb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * 0.66f)))
+                {
+                    RectangleF nextR = new RectangleF(innerPadX, stage.Y + Px(52) + slideOffsetPx * 0.6f, innerPadW, Px(18));
+                    g.DrawString(nextLyricText, nf, nb, nextR, centerFmt);
+                }
+            }
+
+            // Tiny "~Est" corner badge if plain unsynced lyrics fallback is active
+            if (!lyricsIsSynced && totalLines > 0)
+            {
+                using (Font ef = new Font("Segoe UI", 6.4f, FontStyle.Bold, GraphicsUnit.Point))
+                using (SolidBrush eb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * 0.55f)))
+                {
+                    g.DrawString("~Auto", ef, eb, stage.Right - Px(34), stage.Y + Px(4));
+                }
+            }
+
+            g.Clip = oldStageClip;
         }
 
         private void DrawFileShelfTab(Graphics g, NotchTheme th, RectangleF area, float alpha)
@@ -3527,6 +3955,9 @@ namespace MochiNotch
 
             if (!string.IsNullOrEmpty(curTitle))
             {
+                RectangleF songClickZone = new RectangleF(npLeft, musicCard.Y + Px(6), npWidth, Px(38));
+                hitZones.Add(new HitZone("goto_lyrics", songClickZone));
+
                 RectangleF titleClipRect = new RectangleF(npLeft, musicCard.Y + Px(8), npWidth, Px(17));
                 Region prevClip = g.Clip;
                 g.SetClip(titleClipRect, CombineMode.Intersect);
@@ -4994,10 +5425,12 @@ namespace MochiNotch
                         string foundTitle = "";
                         string foundArtist = "";
                         bool isPlaying = false;
+                        bool usedSmtc = false;
 
                         // Layer 1: Native Windows 10/11 System Media Transport Controls (SMTC)
                         if (QuerySmtcNowPlaying(out foundTitle, out foundArtist, out isPlaying))
                         {
+                            usedSmtc = true;
                             nowPlayingTitle = foundTitle;
                             nowPlayingArtist = foundArtist;
                             nowPlayingActive = audioMeterAvailable ? (isPlaying && systemAudioPeakActive) : isPlaying;
@@ -5015,12 +5448,14 @@ namespace MochiNotch
                             nowPlayingArtist = "";
                             nowPlayingActive = false;
                         }
+
+                        HandleTrackTimelineAndLyricsTrigger(foundTitle, foundArtist, usedSmtc);
                     }
                     catch
                     {
                     }
 
-                    // Poll Core Audio peak meter at ~22 Hz (24 x 45ms = 1.08s) for instant, responsive waveform start/stop!
+                    // Poll Core Audio peak meter at ~22 Hz (24 x 45ms = 1.08s) + fast SMTC seek check every ~270ms!
                     for (int slice = 0; slice < 24 && !scannerStopping; slice++)
                     {
                         if (audioMeter != null)
@@ -5050,6 +5485,13 @@ namespace MochiNotch
                                 liveAudioPeak = 0f;
                             }
                         }
+
+                        AdvanceFallbackTrackClock();
+                        if ((slice == 6 || slice == 12 || slice == 18) && !string.IsNullOrEmpty(nowPlayingTitle))
+                        {
+                            PollSmtcTimelineOnlyFast();
+                        }
+
                         Thread.Sleep(45);
                     }
                 }
@@ -5102,6 +5544,8 @@ namespace MochiNotch
                     }
                 }
 
+                UpdateSmtcTimelineFromSession(session, sessionType, isPlaying);
+
                 MethodInfo tryGetProps = sessionType.GetMethod("TryGetMediaPropertiesAsync");
                 if (tryGetProps == null) return false;
 
@@ -5139,6 +5583,899 @@ namespace MochiNotch
             {
                 return false;
             }
+        }
+
+        // =========================================================================
+        // REAL-TIME SYNCED LYRICS ENGINE (SMTC Timeline + LRCLIB + .LRC Parser)
+        // =========================================================================
+
+        private bool HasActiveCompactMiniLyric()
+        {
+            return showCompactLyrics &&
+                   IsAudioCurrentlyPlaying() &&
+                   !string.IsNullOrEmpty(nowPlayingTitle) &&
+                   !string.IsNullOrEmpty(currentLyricText) &&
+                   currentLyricText != "♪ • • • ♪";
+        }
+
+        private static string FormatMmSs(double sec)
+        {
+            if (double.IsNaN(sec) || double.IsInfinity(sec) || sec < 0.0) sec = 0.0;
+            int total = (int)Math.Floor(sec);
+            int mins = total / 60;
+            int secs = total % 60;
+            return string.Format("{0:00}:{1:00}", mins, secs);
+        }
+
+        private static string FormatSignedOffset(double sec)
+        {
+            if (sec >= 0.0) return string.Format("+{0:0.0}s", sec);
+            return string.Format("{0:0.0}s", sec);
+        }
+
+        private void UpdateSmtcTimelineFromSession(object session, Type sessionType, bool isPlaying)
+        {
+            try
+            {
+                MethodInfo getTl = sessionType.GetMethod("GetTimelineProperties");
+                if (getTl == null) return;
+
+                object tlObj = getTl.Invoke(session, null);
+                if (tlObj == null) return;
+
+                Type tlType = getTl.ReturnType;
+                PropertyInfo posProp = tlType.GetProperty("Position");
+                PropertyInfo startProp = tlType.GetProperty("StartTime");
+                PropertyInfo endProp = tlType.GetProperty("EndTime");
+                PropertyInfo updProp = tlType.GetProperty("LastUpdatedTime");
+
+                double posSec = (posProp != null) ? ((TimeSpan)posProp.GetValue(tlObj, null)).TotalSeconds : 0.0;
+                double startSec = (startProp != null) ? ((TimeSpan)startProp.GetValue(tlObj, null)).TotalSeconds : 0.0;
+                double endSec = (endProp != null) ? ((TimeSpan)endProp.GetValue(tlObj, null)).TotalSeconds : 0.0;
+                DateTimeOffset lastUpd = (updProp != null) ? (DateTimeOffset)updProp.GetValue(tlObj, null) : DateTimeOffset.MinValue;
+
+                double dur = Math.Max(0.0, endSec - startSec);
+                double relPos = Math.Max(0.0, posSec - startSec);
+
+                lock (timelineLock)
+                {
+                    if (dur <= 0.1 && relPos <= 0.01)
+                    {
+                        smtcHasTimeline = false;
+                        smtcIsPlayingState = isPlaying;
+                        return;
+                    }
+
+                    DateTime nowUtc = DateTime.UtcNow;
+                    bool usedSdkTimestamp = false;
+
+                    if (lastUpd.Year >= 2015)
+                    {
+                        double age = (nowUtc - lastUpd.UtcDateTime).TotalSeconds;
+                        double projected = isPlaying ? (relPos + Math.Max(0.0, age)) : relPos;
+                        if (age >= -2.0 && age <= 3600.0 && (dur <= 1.0 || projected <= dur + 5.0))
+                        {
+                            smtcAnchorPosSec = projected;
+                            smtcAnchorUtc = nowUtc;
+                            lastRawSmtcPosSec = relPos;
+                            usedSdkTimestamp = true;
+                        }
+                    }
+
+                    if (!usedSdkTimestamp)
+                    {
+                        if (!smtcHasTimeline || Math.Abs(relPos - lastRawSmtcPosSec) > 0.08 || smtcIsPlayingState != isPlaying)
+                        {
+                            lastRawSmtcPosSec = relPos;
+                            smtcAnchorPosSec = relPos;
+                            smtcAnchorUtc = nowUtc;
+                        }
+                    }
+
+                    smtcDurationSec = dur;
+                    smtcHasTimeline = true;
+                    smtcIsPlayingState = isPlaying;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void PollSmtcTimelineOnlyFast()
+        {
+            if (smtcSessionManager == null || smtcManagerType == null) return;
+            try
+            {
+                MethodInfo getSession = smtcManagerType.GetMethod("GetCurrentSession");
+                if (getSession == null) return;
+
+                object session = getSession.Invoke(smtcSessionManager, null);
+                if (session == null) return;
+
+                Type sessionType = getSession.ReturnType;
+                bool isPlaying = false;
+                MethodInfo getPb = sessionType.GetMethod("GetPlaybackInfo");
+                if (getPb != null)
+                {
+                    object pbInfo = getPb.Invoke(session, null);
+                    if (pbInfo != null)
+                    {
+                        PropertyInfo pbStatusProp = getPb.ReturnType.GetProperty("PlaybackStatus");
+                        if (pbStatusProp != null)
+                        {
+                            isPlaying = (Convert.ToInt32(pbStatusProp.GetValue(pbInfo, null)) == 4);
+                        }
+                    }
+                }
+                UpdateSmtcTimelineFromSession(session, sessionType, isPlaying);
+            }
+            catch
+            {
+            }
+        }
+
+        private void AdvanceFallbackTrackClock()
+        {
+            DateTime nowUtc = DateTime.UtcNow;
+            lock (timelineLock)
+            {
+                double dt = (nowUtc - fallbackLastUtc).TotalSeconds;
+                fallbackLastUtc = nowUtc;
+                if (!smtcHasTimeline && !string.IsNullOrEmpty(timelineTrackKey) && dt > 0.0 && dt < 2.0)
+                {
+                    if (IsAudioCurrentlyPlaying())
+                    {
+                        fallbackTrackPosSec += dt;
+                    }
+                }
+            }
+        }
+
+        private void HandleTrackTimelineAndLyricsTrigger(string title, string artist, bool usedSmtc)
+        {
+            if (string.IsNullOrEmpty(title))
+            {
+                lock (timelineLock)
+                {
+                    timelineTrackKey = "";
+                    smtcHasTimeline = false;
+                    smtcDurationSec = 0.0;
+                    smtcAnchorPosSec = 0.0;
+                    fallbackTrackPosSec = 0.0;
+                }
+                lock (lyricsLock)
+                {
+                    lyricsCurrentKey = "";
+                    activeLyricsList.Clear();
+                    lyricsIsFetching = false;
+                    lyricsIsInstrumental = false;
+                    lyricsNotFound = false;
+                }
+                return;
+            }
+
+            string trackKey = title.Trim() + "||" + (artist ?? "").Trim();
+            double knownDuration = 0.0;
+            bool isNewTrack = false;
+
+            lock (timelineLock)
+            {
+                if (!usedSmtc)
+                    smtcHasTimeline = false;
+
+                if (!string.Equals(timelineTrackKey, trackKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    timelineTrackKey = trackKey;
+                    fallbackTrackPosSec = 0.0;
+                    fallbackLastUtc = DateTime.UtcNow;
+                    if (!usedSmtc)
+                    {
+                        smtcDurationSec = 0.0;
+                        smtcAnchorPosSec = 0.0;
+                    }
+                    isNewTrack = true;
+                }
+                knownDuration = smtcDurationSec;
+            }
+
+            if (isNewTrack)
+            {
+                lyricOffsetSec = 0.0;
+            }
+
+            EnsureLyricsForTrack(title, artist, knownDuration, false);
+        }
+
+        private double GetCurrentPlaybackPositionSec(out double totalDurationSec)
+        {
+            lock (timelineLock)
+            {
+                totalDurationSec = smtcDurationSec;
+                if (smtcHasTimeline)
+                {
+                    double pos = smtcAnchorPosSec;
+                    bool advancing = smtcIsPlayingState && (!audioMeterAvailable || systemAudioPeakActive);
+                    if (advancing)
+                    {
+                        pos += Math.Max(0.0, (DateTime.UtcNow - smtcAnchorUtc).TotalSeconds);
+                    }
+                    if (smtcDurationSec > 1.0 && pos > smtcDurationSec)
+                        pos = smtcDurationSec;
+                    return Math.Max(0.0, pos);
+                }
+                return Math.Max(0.0, fallbackTrackPosSec);
+            }
+        }
+
+        private void UpdateActiveSyncedLyricFrame(float dt)
+        {
+            if (lyricSlideAnim < 1f)
+                lyricSlideAnim = Math.Min(1f, lyricSlideAnim + dt * 4.4f);
+
+            if (IsAudioCurrentlyPlaying())
+                lyricMarqueeTimer += dt;
+
+            if (string.IsNullOrEmpty(nowPlayingTitle))
+            {
+                currentLyricIndex = -1;
+                prevLyricText = "";
+                currentLyricText = "";
+                nextLyricText = "";
+                liveDisplayPosSec = 0.0;
+                liveDisplayDurSec = 0.0;
+                return;
+            }
+
+            double durSec;
+            double posSec = GetCurrentPlaybackPositionSec(out durSec);
+            liveDisplayPosSec = posSec;
+            liveDisplayDurSec = durSec;
+
+            double effectiveTime = posSec + lyricOffsetSec + 0.08;
+
+            lock (lyricsLock)
+            {
+                int count = activeLyricsList.Count;
+                if (count == 0)
+                {
+                    currentLyricIndex = -1;
+                    prevLyricText = "";
+                    currentLyricText = "";
+                    nextLyricText = "";
+                    return;
+                }
+
+                // Binary search for active lyric line at effectiveTime
+                int lo = 0;
+                int hi = count - 1;
+                int foundIdx = -1;
+                while (lo <= hi)
+                {
+                    int mid = (lo + hi) >> 1;
+                    if (activeLyricsList[mid].TimeSec <= effectiveTime)
+                    {
+                        foundIdx = mid;
+                        lo = mid + 1;
+                    }
+                    else
+                    {
+                        hi = mid - 1;
+                    }
+                }
+
+                if (foundIdx != currentLyricIndex)
+                {
+                    currentLyricIndex = foundIdx;
+                    lyricSlideAnim = 0f;
+                    lyricMarqueeTimer = 0f;
+                }
+
+                prevLyricText = (foundIdx > 0) ? activeLyricsList[foundIdx - 1].Text : "";
+                currentLyricText = (foundIdx >= 0) ? activeLyricsList[foundIdx].Text : "♪ • • • ♪";
+                nextLyricText = (foundIdx + 1 < count) ? activeLyricsList[foundIdx + 1].Text : "";
+            }
+        }
+
+        private void EnsureLyricsForTrack(string rawTitle, string rawArtist, double durationSec, bool forceRefetch)
+        {
+            if (string.IsNullOrEmpty(rawTitle)) return;
+            string key = rawTitle.Trim() + "||" + (rawArtist ?? "").Trim();
+
+            int myGen;
+            lock (lyricsLock)
+            {
+                if (!forceRefetch && string.Equals(lyricsCurrentKey, key, StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                lyricsCurrentKey = key;
+                if (!forceRefetch && lyricsCache.ContainsKey(key))
+                {
+                    ApplyCachedLyricsLocked(lyricsCache[key]);
+                    return;
+                }
+
+                activeLyricsList.Clear();
+                lyricsIsFetching = true;
+                lyricsIsSynced = false;
+                lyricsIsInstrumental = false;
+                lyricsNotFound = false;
+                currentLyricIndex = -1;
+                prevLyricText = "";
+                currentLyricText = "";
+                nextLyricText = "";
+                myGen = ++lyricsRequestGen;
+            }
+
+            Thread fetchThread = new Thread(() =>
+            {
+                CachedLyricsData fetched = FetchBestLyricsFromLrclib(rawTitle, rawArtist, durationSec);
+                lock (lyricsLock)
+                {
+                    if (lyricsCache.Count > 40)
+                        lyricsCache.Clear();
+                    lyricsCache[key] = fetched;
+
+                    if (myGen == lyricsRequestGen && string.Equals(lyricsCurrentKey, key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ApplyCachedLyricsLocked(fetched);
+                    }
+                }
+            });
+            fetchThread.IsBackground = true;
+            fetchThread.Start();
+        }
+
+        private void ApplyCachedLyricsLocked(CachedLyricsData data)
+        {
+            lyricsIsFetching = false;
+            activeLyricsList.Clear();
+            if (data != null && data.IsInstrumental)
+            {
+                lyricsIsInstrumental = true;
+                lyricsIsSynced = true;
+                lyricsNotFound = false;
+                return;
+            }
+            if (data != null && data.Found && data.Lines != null && data.Lines.Count > 0)
+            {
+                activeLyricsList.AddRange(data.Lines);
+                lyricsIsSynced = data.IsSynced;
+                lyricsIsInstrumental = false;
+                lyricsNotFound = false;
+            }
+            else
+            {
+                lyricsIsSynced = false;
+                lyricsIsInstrumental = false;
+                lyricsNotFound = true;
+            }
+        }
+
+        private static CachedLyricsData FetchBestLyricsFromLrclib(string rawTitle, string rawArtist, double durationSec)
+        {
+            CachedLyricsData emptyResult = new CachedLyricsData { Found = false };
+            try
+            {
+                EnableTls12();
+                string cleanTrack;
+                string cleanArtist;
+                string altTrackNoFeat;
+                CleanTrackAndArtistForLyrics(rawTitle, rawArtist, out cleanTrack, out cleanArtist, out altTrackNoFeat);
+
+                if (string.IsNullOrEmpty(cleanTrack))
+                    return emptyResult;
+
+                List<string> urls = new List<string>(3);
+                if (!string.IsNullOrEmpty(cleanArtist))
+                {
+                    urls.Add("https://lrclib.net/api/search?track_name=" + Uri.EscapeDataString(cleanTrack) +
+                             "&artist_name=" + Uri.EscapeDataString(cleanArtist));
+                    urls.Add("https://lrclib.net/api/search?q=" + Uri.EscapeDataString(cleanArtist + " " + cleanTrack));
+                }
+                else
+                {
+                    urls.Add("https://lrclib.net/api/search?q=" + Uri.EscapeDataString(cleanTrack));
+                }
+
+                if (!string.IsNullOrEmpty(altTrackNoFeat) && !string.Equals(altTrackNoFeat, cleanTrack, StringComparison.OrdinalIgnoreCase))
+                {
+                    string qAlt = string.IsNullOrEmpty(cleanArtist) ? altTrackNoFeat : (cleanArtist + " " + altTrackNoFeat);
+                    urls.Add("https://lrclib.net/api/search?q=" + Uri.EscapeDataString(qAlt));
+                }
+
+                CachedLyricsData bestPlainFallback = null;
+
+                for (int u = 0; u < urls.Count; u++)
+                {
+                    string json = HttpGetLrclibJson(urls[u]);
+                    if (string.IsNullOrEmpty(json)) continue;
+
+                    List<string> objects = SplitTopLevelJsonObjects(json);
+                    if (objects.Count == 0) continue;
+
+                    int bestScore = int.MinValue;
+                    CachedLyricsData bestSynced = null;
+
+                    for (int i = 0; i < objects.Count; i++)
+                    {
+                        string obj = objects[i];
+                        bool instrumental = ReadJsonBoolField(obj, "instrumental");
+                        string candTrack = ReadJsonStringField(obj, "trackName");
+                        string candArtist = ReadJsonStringField(obj, "artistName");
+                        double candDur = ReadJsonDoubleField(obj, "duration");
+                        string syncedLrc = ReadJsonStringField(obj, "syncedLyrics");
+                        string plainLrc = ReadJsonStringField(obj, "plainLyrics");
+
+                        int score = 0;
+                        if (!string.IsNullOrEmpty(candTrack))
+                        {
+                            if (string.Equals(candTrack.Trim(), cleanTrack, StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(candTrack.Trim(), altTrackNoFeat, StringComparison.OrdinalIgnoreCase))
+                                score += 260;
+                            else if (candTrack.IndexOf(cleanTrack, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                     cleanTrack.IndexOf(candTrack, StringComparison.OrdinalIgnoreCase) >= 0)
+                                score += 140;
+                        }
+
+                        if (!string.IsNullOrEmpty(cleanArtist) && !string.IsNullOrEmpty(candArtist))
+                        {
+                            if (candArtist.IndexOf(cleanArtist, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                cleanArtist.IndexOf(candArtist, StringComparison.OrdinalIgnoreCase) >= 0)
+                                score += 240;
+                            else
+                                score -= 90;
+                        }
+
+                        if (durationSec > 10.0 && candDur > 10.0)
+                        {
+                            double diff = Math.Abs(candDur - durationSec);
+                            if (diff <= 3.5) score += 280;
+                            else if (diff <= 10.0) score += 150;
+                            else if (diff <= 22.0) score += 40;
+                            else score -= 110;
+                        }
+
+                        if (!string.IsNullOrEmpty(syncedLrc))
+                        {
+                            List<LyricEntry> parsed = ParseSyncedLrc(syncedLrc);
+                            if (parsed.Count >= 2)
+                            {
+                                int totalScore = score + 1000;
+                                if (totalScore > bestScore)
+                                {
+                                    bestScore = totalScore;
+                                    bestSynced = new CachedLyricsData
+                                    {
+                                        Found = true,
+                                        IsSynced = true,
+                                        IsInstrumental = false,
+                                        Lines = parsed
+                                    };
+                                }
+                            }
+                        }
+                        else if (instrumental && score >= 220 && bestSynced == null)
+                        {
+                            bestSynced = new CachedLyricsData
+                            {
+                                Found = true,
+                                IsSynced = true,
+                                IsInstrumental = true
+                            };
+                        }
+                        else if (!string.IsNullOrEmpty(plainLrc) && bestPlainFallback == null && score >= 120)
+                        {
+                            double estDur = (durationSec > 20.0) ? durationSec : ((candDur > 20.0) ? candDur : 200.0);
+                            List<LyricEntry> plainParsed = BuildEstimatedLinesFromPlainLyrics(plainLrc, estDur);
+                            if (plainParsed.Count >= 2)
+                            {
+                                bestPlainFallback = new CachedLyricsData
+                                {
+                                    Found = true,
+                                    IsSynced = false,
+                                    IsInstrumental = false,
+                                    Lines = plainParsed
+                                };
+                            }
+                        }
+                    }
+
+                    if (bestSynced != null)
+                        return bestSynced;
+                }
+
+                if (bestPlainFallback != null)
+                    return bestPlainFallback;
+            }
+            catch
+            {
+            }
+            return emptyResult;
+        }
+
+        private static string HttpGetLrclibJson(string url)
+        {
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.UserAgent = "MochiNotch-Windows/" + AppVersionString + " (https://github.com/jovan-rgb/mochi-notch)";
+                req.Accept = "application/json";
+                req.Timeout = 9000;
+                req.ReadWriteTimeout = 9000;
+
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    return sr.ReadToEnd();
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static void CleanTrackAndArtistForLyrics(
+            string rawTitle, string rawArtist,
+            out string cleanTrack, out string cleanArtist, out string altTrackNoFeat)
+        {
+            string t = StripBmpSafe(rawTitle ?? "").Trim();
+            string a = StripBmpSafe(rawArtist ?? "").Trim();
+
+            // Strip common audio/video file extensions if playing in VLC / PotPlayer / foobar2000
+            string[] exts = { ".mp3", ".flac", ".m4a", ".wav", ".ogg", ".opus", ".mp4", ".mkv", ".webm", ".avi" };
+            for (int i = 0; i < exts.Length; i++)
+            {
+                if (t.EndsWith(exts[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    t = t.Substring(0, t.Length - exts[i].Length).Trim();
+                    break;
+                }
+            }
+
+            // Strip leading track numbers like "01. " or "03 - "
+            t = Regex.Replace(t, @"^\d{1,2}\s*[\.\-]\s+", "");
+
+            // Strip YouTube / MV / Remaster noise tags in parentheses or brackets
+            t = Regex.Replace(t,
+                @"[\(\[\{][^\)\]\}]*\b(official|lyric|lyrics|lirik|video|audio|mv|m\/v|visualizer|live|hd|4k|hq|remaster|remastered|karaoke|terjemahan|sub\s+indo|color\s+coded|explicit|clean|version|ver\.)\b[^\)\]\}]*[\)\]\}]",
+                "", RegexOptions.IgnoreCase);
+            t = Regex.Replace(t, @"\s+[\|\-]\s+(official\s+.*|remastered.*|lyric\s+video.*|music\s+video.*)$", "", RegexOptions.IgnoreCase);
+            t = Regex.Replace(t, @"\s+", " ").Trim();
+
+            // Ignore generic platform/player names as artist
+            string[] platformNames =
+            {
+                "youtube", "youtube music", "spotify", "spotify web", "soundcloud",
+                "chrome", "edge", "firefox", "brave", "opera", "vivaldi",
+                "vlc", "media player", "potplayer", "potplayermini64", "potplayermini",
+                "mpv", "foobar2000", "aimp", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64", "musicbee", "twitch", "netflix"
+            };
+            for (int i = 0; i < platformNames.Length; i++)
+            {
+                if (string.Equals(a, platformNames[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    a = "";
+                    break;
+                }
+            }
+
+            // Clean YouTube channel suffixes like " - Topic", "VEVO", " Official"
+            if (!string.IsNullOrEmpty(a))
+            {
+                a = Regex.Replace(a, @"\s*-\s*Topic$", "", RegexOptions.IgnoreCase).Trim();
+                if (a.Length > 5 && a.EndsWith("VEVO", StringComparison.OrdinalIgnoreCase))
+                    a = a.Substring(0, a.Length - 4).Trim();
+                a = Regex.Replace(a, @"\s+Official$", "", RegexOptions.IgnoreCase).Trim();
+            }
+
+            // Split "Artist - Song Title" (standard on YouTube & local media files!)
+            string[] dashSeps = { " - ", " \u2013 ", " \u2014 " };
+            for (int i = 0; i < dashSeps.Length; i++)
+            {
+                int sep = t.IndexOf(dashSeps[i], StringComparison.Ordinal);
+                if (sep > 1 && sep < t.Length - dashSeps[i].Length - 1)
+                {
+                    string left = t.Substring(0, sep).Trim();
+                    string right = t.Substring(sep + dashSeps[i].Length).Trim();
+                    if (string.IsNullOrEmpty(a))
+                    {
+                        a = left;
+                        t = right;
+                    }
+                    else if (left.IndexOf(a, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                             a.IndexOf(left, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        t = right;
+                    }
+                    break;
+                }
+            }
+
+            t = t.Trim(' ', '"', '\'', '\u300C', '\u300D', '\u300E', '\u300F');
+            cleanTrack = t;
+            cleanArtist = a;
+
+            // Secondary query without "(feat. ...)" / "ft. ..."
+            string noFeat = Regex.Replace(t, @"[\(\[]?\b(feat\.?|ft\.?|featuring)\b[^\)\]]*[\)\]]?", "", RegexOptions.IgnoreCase);
+            altTrackNoFeat = Regex.Replace(noFeat, @"\s+", " ").Trim();
+        }
+
+        private static string StripBmpSafe(string input)
+        {
+            if (string.IsNullOrEmpty(input)) return "";
+            StringBuilder sb = new StringBuilder(input.Length);
+            for (int i = 0; i < input.Length; i++)
+            {
+                char ch = input[i];
+                // Omit UTF-16 surrogate pairs (> U+FFFF) so Windows GDI+ never draws square boxes
+                if (!char.IsSurrogate(ch))
+                    sb.Append(ch);
+            }
+            return sb.ToString();
+        }
+
+        private static List<LyricEntry> ParseSyncedLrc(string rawLrc)
+        {
+            List<LyricEntry> list = new List<LyricEntry>();
+            if (string.IsNullOrEmpty(rawLrc)) return list;
+
+            double globalOffsetSec = 0.0;
+            Match offMatch = Regex.Match(rawLrc, @"\[offset:\s*([+\-]?\d+)\s*\]", RegexOptions.IgnoreCase);
+            if (offMatch.Success)
+            {
+                int ms;
+                if (int.TryParse(offMatch.Groups[1].Value, out ms))
+                    globalOffsetSec = -ms / 1000.0;
+            }
+
+            Regex tagRx = new Regex(@"\[(\d{1,3}):(\d{2})(?:[\.:](\d{1,3}))?\]");
+            Regex inlineWordTagRx = new Regex(@"<\d{1,3}:\d{2}(?:[\.:]\d{1,3})?>");
+
+            string[] lines = rawLrc.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i];
+                if (string.IsNullOrEmpty(line)) continue;
+
+                MatchCollection matches = tagRx.Matches(line);
+                if (matches.Count == 0) continue;
+
+                Match lastTag = matches[matches.Count - 1];
+                string lyricBody = line.Substring(lastTag.Index + lastTag.Length);
+                lyricBody = inlineWordTagRx.Replace(lyricBody, "");
+                lyricBody = StripBmpSafe(lyricBody).Trim();
+
+                for (int m = 0; m < matches.Count; m++)
+                {
+                    Match tm = matches[m];
+                    int mins = int.Parse(tm.Groups[1].Value, CultureInfo.InvariantCulture);
+                    int secs = int.Parse(tm.Groups[2].Value, CultureInfo.InvariantCulture);
+                    double frac = 0.0;
+                    if (tm.Groups[3].Success)
+                    {
+                        string fs = tm.Groups[3].Value;
+                        int fVal = int.Parse(fs, CultureInfo.InvariantCulture);
+                        if (fs.Length == 1) frac = fVal / 10.0;
+                        else if (fs.Length == 2) frac = fVal / 100.0;
+                        else frac = fVal / 1000.0;
+                    }
+                    double tSec = Math.Max(0.0, mins * 60.0 + secs + frac + globalOffsetSec);
+                    list.Add(new LyricEntry
+                    {
+                        TimeSec = tSec,
+                        Text = lyricBody
+                    });
+                }
+            }
+
+            list.Sort((x, y) => x.TimeSec.CompareTo(y.TimeSec));
+
+            // Clean up empty timestamp markers (turn long >=4s instrumental breaks into cute musical notes, drop tiny blank duplicates)
+            List<LyricEntry> cleaned = new List<LyricEntry>(list.Count);
+            for (int i = 0; i < list.Count; i++)
+            {
+                LyricEntry cur = list[i];
+                if (string.IsNullOrEmpty(cur.Text))
+                {
+                    double nextTime = (i + 1 < list.Count) ? list[i + 1].TimeSec : (cur.TimeSec + 10.0);
+                    if ((nextTime - cur.TimeSec) >= 4.0 && (cleaned.Count == 0 || cleaned[cleaned.Count - 1].Text != "♪ • • • ♪"))
+                    {
+                        cleaned.Add(new LyricEntry { TimeSec = cur.TimeSec, Text = "♪ • • • ♪" });
+                    }
+                }
+                else
+                {
+                    cleaned.Add(cur);
+                }
+            }
+
+            return cleaned;
+        }
+
+        private static List<LyricEntry> BuildEstimatedLinesFromPlainLyrics(string plainLyrics, double durationSec)
+        {
+            List<LyricEntry> result = new List<LyricEntry>();
+            if (string.IsNullOrEmpty(plainLyrics)) return result;
+
+            string[] rawLines = plainLyrics.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            List<string> valid = new List<string>();
+            for (int i = 0; i < rawLines.Length; i++)
+            {
+                string s = StripBmpSafe(rawLines[i]).Trim();
+                if (!string.IsNullOrEmpty(s))
+                    valid.Add(s);
+            }
+
+            if (valid.Count == 0) return result;
+            double span = Math.Max(60.0, durationSec - 10.0);
+            double step = span / valid.Count;
+            for (int i = 0; i < valid.Count; i++)
+            {
+                result.Add(new LyricEntry
+                {
+                    TimeSec = 4.0 + i * step,
+                    Text = valid[i]
+                });
+            }
+            return result;
+        }
+
+        private static List<string> SplitTopLevelJsonObjects(string json)
+        {
+            List<string> objs = new List<string>();
+            if (string.IsNullOrEmpty(json)) return objs;
+
+            int depth = 0;
+            int objStart = -1;
+            bool inStr = false;
+            bool esc = false;
+
+            for (int i = 0; i < json.Length; i++)
+            {
+                char c = json[i];
+                if (inStr)
+                {
+                    if (esc) esc = false;
+                    else if (c == '\\') esc = true;
+                    else if (c == '"') inStr = false;
+                    continue;
+                }
+
+                if (c == '"')
+                {
+                    inStr = true;
+                }
+                else if (c == '{')
+                {
+                    if (depth == 0) objStart = i;
+                    depth++;
+                }
+                else if (c == '}')
+                {
+                    depth--;
+                    if (depth == 0 && objStart >= 0)
+                    {
+                        objs.Add(json.Substring(objStart, i - objStart + 1));
+                        objStart = -1;
+                    }
+                }
+            }
+            return objs;
+        }
+
+        private static int FindJsonFieldValueStart(string jsonObj, string fieldName)
+        {
+            string needle = "\"" + fieldName + "\"";
+            bool inStr = false;
+            bool esc = false;
+
+            for (int i = 0; i <= jsonObj.Length - needle.Length; i++)
+            {
+                char c = jsonObj[i];
+                if (inStr)
+                {
+                    if (esc) esc = false;
+                    else if (c == '\\') esc = true;
+                    else if (c == '"') inStr = false;
+                    continue;
+                }
+
+                if (c == '"')
+                {
+                    if (string.CompareOrdinal(jsonObj, i, needle, 0, needle.Length) == 0)
+                    {
+                        int k = i + needle.Length;
+                        while (k < jsonObj.Length && char.IsWhiteSpace(jsonObj[k])) k++;
+                        if (k < jsonObj.Length && jsonObj[k] == ':')
+                        {
+                            k++;
+                            while (k < jsonObj.Length && char.IsWhiteSpace(jsonObj[k])) k++;
+                            return k;
+                        }
+                    }
+                    inStr = true;
+                }
+            }
+            return -1;
+        }
+
+        private static string ReadJsonStringField(string jsonObj, string fieldName)
+        {
+            int pos = FindJsonFieldValueStart(jsonObj, fieldName);
+            if (pos < 0 || pos >= jsonObj.Length || jsonObj[pos] != '"')
+                return null;
+
+            StringBuilder sb = new StringBuilder(128);
+            for (int i = pos + 1; i < jsonObj.Length; i++)
+            {
+                char c = jsonObj[i];
+                if (c == '"')
+                    return sb.ToString();
+
+                if (c == '\\' && i + 1 < jsonObj.Length)
+                {
+                    i++;
+                    char n = jsonObj[i];
+                    switch (n)
+                    {
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        case '/': sb.Append('/'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'b': sb.Append('\b'); break;
+                        case 'f': sb.Append('\f'); break;
+                        case 'u':
+                            if (i + 4 < jsonObj.Length)
+                            {
+                                string hex = jsonObj.Substring(i + 1, 4);
+                                int code;
+                                if (int.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                                {
+                                    char uch = (char)code;
+                                    if (!char.IsSurrogate(uch))
+                                        sb.Append(uch);
+                                }
+                                i += 4;
+                            }
+                            break;
+                        default:
+                            sb.Append(n);
+                            break;
+                    }
+                }
+                else
+                {
+                    if (!char.IsSurrogate(c))
+                        sb.Append(c);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static double ReadJsonDoubleField(string jsonObj, string fieldName)
+        {
+            int pos = FindJsonFieldValueStart(jsonObj, fieldName);
+            if (pos < 0 || pos >= jsonObj.Length) return 0.0;
+            int end = pos;
+            while (end < jsonObj.Length && (char.IsDigit(jsonObj[end]) || jsonObj[end] == '.' || jsonObj[end] == '-' || jsonObj[end] == '+' || jsonObj[end] == 'e' || jsonObj[end] == 'E'))
+                end++;
+            if (end == pos) return 0.0;
+            double val;
+            if (double.TryParse(jsonObj.Substring(pos, end - pos), NumberStyles.Float, CultureInfo.InvariantCulture, out val))
+                return val;
+            return 0.0;
+        }
+
+        private static bool ReadJsonBoolField(string jsonObj, string fieldName)
+        {
+            int pos = FindJsonFieldValueStart(jsonObj, fieldName);
+            if (pos < 0 || pos + 4 > jsonObj.Length) return false;
+            return string.Compare(jsonObj, pos, "true", 0, 4, StringComparison.OrdinalIgnoreCase) == 0;
         }
 
         private static string CleanSourceAppName(string appId)

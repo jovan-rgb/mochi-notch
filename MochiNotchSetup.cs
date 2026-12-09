@@ -14,7 +14,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch Setup Installer")]
 [assembly: AssemblyDescription("Installer & Uninstaller for MochiNotch Cute Windows Notch")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.5.3.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
 
 namespace MochiNotchSetup
 {
@@ -22,7 +22,7 @@ namespace MochiNotchSetup
     {
         public const string AppId = "MochiNotch";
         public const string AppDisplayName = "MochiNotch - Cute Windows Notch";
-        public const string AppVersion = "1.5.3";
+        public const string AppVersion = "1.6.0";
         public const string AppPublisher = "MochiNotch";
         public const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MochiNotch";
         public const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -627,10 +627,10 @@ namespace MochiNotchSetup
             {
                 g.DrawString("MochiNotch v" + SetupEngine.AppVersion + " ♥", tf, tb, Px(98), Px(26));
                 g.DrawString(L(
-                    "Notch Lucu, Drop File & Folder, OTA Update & Multi-Bahasa",
-                    "Cute Notch, File/Folder Drop, OTA Update & Multi-Language",
-                    "かわいいノッチ・ファイルドロップ・OTA自動更新・多言語対応",
-                    "귀여운 노치 • 파일/폴더 드롭 • OTA 업데이트 • 다국어"), sf, sb, Px(100), Px(58));
+                    "Notch Lucu, Lirik Lagu Sinkron, Drop File & OTA Update",
+                    "Cute Notch, Live Synced Lyrics, File Drop & OTA Update",
+                    "かわいいノッチ・リアルタイム同期歌詞・ファイル・OTA更新",
+                    "귀여운 노치 • 실시간 싱크 가사 • 파일 드롭 • OTA"), sf, sb, Px(100), Px(58));
             }
 
             using (Pen bottomLine = new Pen(Color.FromArgb(80, 255, 135, 183), 1f))
