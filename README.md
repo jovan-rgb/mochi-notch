@@ -35,7 +35,7 @@ Widget **Notch / Dynamic Island** bergaya imut (Kawaii) untuk **Windows 10 / 11*
   - Mendukung **Bahasa Indonesia (`ID`)**, **English (`EN`)**, **日本語 (`JA`)**, dan **한국어 (`KO`)** — ganti bahasa dalam 1 klik langsung dari tombol `[ID/EN/JA/KO]` di pojok kanan atas notch atau lewat menu Klik Kanan!
 - **🌐 Universal Smart Auto-Hide Tab (Semua Aplikasi)**:
   - Mendeteksi otomatis barisan tab atas di **semua aplikasi** (*Browser, Windows 11 File Explorer, Windows Terminal, Notepad, IDE, dll.*), melipat menjadi *Mini-Peek Handle (`5px`)* agar tab tengah bebas diklik namun notch tetap bisa dibuka kapan saja.
-- **4 Karakter Peliharaan Lucu** (*Mochi Cat, Sakura Bunny, Boba Bear, Matcha Frog*), **4 Tema Warna Kawaii**, **🍅 Fokus Timer (Pomodoro)**, dan **💻 Status CPU / RAM / Baterai**.
+- **4 Karakter Peliharaan Lucu** (*Mochi Cat, Sakura Bunny, Boba Bear, Matcha Frog*), **4 Tema Warna Kawaii**, **🍅 Fokus Timer (Pomodoro)**, dan **💻 Monitoring Real-Time CPU / GPU (% + Suhu °C / VRAM) / RAM / Baterai**.
 
 ## 💖 Dukung Pengembangan (Support via Trakteer)
 Suka pakai **MochiNotch**? Kamu bisa mendukung pengembangan fitur-fitur lucu berikutnya lewat **Trakteer** di sini yaa~ Terima kasih banyak! `(^ω^) ♥`

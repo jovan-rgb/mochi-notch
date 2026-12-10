@@ -1,5 +1,6 @@
 import Cocoa
 import QuartzCore
+import IOKit
 import IOKit.ps
 import Darwin
 
@@ -15,7 +16,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.7.0"
+let AppVersionString = "1.8.0"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -291,8 +292,10 @@ final class MochiNotchController: NSObject {
     var pomoLabel: String = "25m"
     var lastPomoTick: Date = Date()
 
-    // Mac System Stats (CPU / RAM / Battery)
+    // Mac System Stats (CPU / GPU / RAM / Battery)
     var cpuPercent: CGFloat = 10
+    var gpuPercent: CGFloat = 0
+    var gpuVramGb: CGFloat = 0
     var ramPercent: Int = 45
     var ramUsedGb: CGFloat = 7.2
     var ramTotalGb: CGFloat = 16.0
@@ -1676,6 +1679,53 @@ final class MochiNotchController: NSObject {
                     break
                 }
             }
+        }
+
+        // 4. GPU Utilization % & Active GPU Memory via IOKit IOAccelerator (Apple Silicon M1-M4 & Intel/AMD)
+        sampleMacGpuStats()
+    }
+
+    private func sampleMacGpuStats() {
+        var iterator: io_iterator_t = 0
+        guard let matching = IOServiceMatching("IOAccelerator") else { return }
+        let kr = IOServiceGetMatchingServices(mach_port_t(0), matching, &iterator)
+        guard kr == KERN_SUCCESS else { return }
+        defer { IOObjectRelease(iterator) }
+
+        var maxUtil: CGFloat = 0
+        var vramBytes: Int64 = 0
+        var foundUtil = false
+
+        var entry: io_object_t = IOIteratorNext(iterator)
+        while entry != 0 {
+            var propsRef: Unmanaged<CFMutableDictionary>? = nil
+            if IORegistryEntryCreateCFProperties(entry, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+               let props = propsRef?.takeRetainedValue() as? [String: Any],
+               let perf = props["PerformanceStatistics"] as? [String: Any] {
+                let utilKeys = ["Device Utilization %", "GPU Activity(%)", "Renderer Utilization %", "Tiler Utilization %"]
+                for k in utilKeys {
+                    if let num = perf[k] as? NSNumber {
+                        let v = CGFloat(num.doubleValue)
+                        if v >= 0 && v <= 100 {
+                            foundUtil = true
+                            if v > maxUtil { maxUtil = v }
+                        }
+                    }
+                }
+                if let memNum = (perf["In use system memory"] ?? perf["vramUsedBytes"]) as? NSNumber {
+                    let b = memNum.int64Value
+                    if b > vramBytes { vramBytes = b }
+                }
+            }
+            IOObjectRelease(entry)
+            entry = IOIteratorNext(iterator)
+        }
+
+        if foundUtil {
+            gpuPercent = max(0, min(100, gpuPercent * 0.35 + maxUtil * 0.65))
+        }
+        if vramBytes > 0 {
+            gpuVramGb = CGFloat(Double(vramBytes) / (1024.0 * 1024.0 * 1024.0))
         }
     }
 
@@ -3152,22 +3202,32 @@ final class MochiNotchController: NSObject {
     }
 
     private func drawSystemTab(ctx: CGContext, th: NotchTheme, area: CGRect, alpha: CGFloat) {
-        let topH: CGFloat = 68
-        let cardW = (area.width - 12) / 3.0
-        let titles = ["CPU Mac", "RAM Mac", L("Baterai", "Battery", "バッテリー", "배터리")]
-        let vals = [
-            String(format: "%.0f%%", cpuPercent),
-            String(format: "%.1f/%.0fG", ramUsedGb, ramTotalGb),
-            hasBattery ? "\(batteryPercent)%" + (batteryCharging ? " ⚡" : "") : "AC Mac"
-        ]
-        let fracs: [CGFloat] = [cpuPercent / 100.0, CGFloat(ramPercent) / 100.0, CGFloat(batteryPercent) / 100.0]
+        // Sleek 2x2 Hardware Monitor Grid (CPU, GPU, RAM, Battery/Power) + Bottom GitHub OTA Bar
+        let colGap: CGFloat = 6
+        let rowGap: CGFloat = 4
+        let cardW = (area.width - colGap) * 0.5
+        let cardH: CGFloat = 32.5
 
-        for i in 0..<3 {
-            let cr = CGRect(x: area.minX + CGFloat(i) * (cardW + 6), y: area.minY, width: cardW, height: topH)
-            fillRoundRect(ctx, cr, radius: 12, fill: th.cardBg.withFactor(alpha))
-            drawText(titles[i], in: CGRect(x: cr.minX + 10, y: cr.minY + 7, width: cr.width - 20, height: 14), font: NSFont.systemFont(ofSize: 9.2, weight: .bold), color: th.textSecondary.withFactor(alpha))
-            drawText(vals[i], in: CGRect(x: cr.minX + 10, y: cr.minY + 24, width: cr.width - 20, height: 20), font: NSFont.monospacedDigitSystemFont(ofSize: 13.0, weight: .bold), color: th.textPrimary.withFactor(alpha))
-            drawProgressBar(ctx: ctx, th: th, r: CGRect(x: cr.minX + 10, y: cr.minY + 51, width: cr.width - 20, height: 6), value: fracs[i], alpha: alpha)
+        let gpuStr = gpuVramGb >= 0.1
+            ? String(format: "%.0f%% • %.1fG", gpuPercent, gpuVramGb)
+            : String(format: "%.0f%%", gpuPercent)
+        let batTitle = hasBattery
+            ? (batteryCharging ? L("• Baterai ⚡", "• Battery ⚡", "• バッテリー ⚡", "• 배터리 ⚡") : L("• Baterai", "• Battery", "• バッテリー", "• 배터리"))
+            : L("• Daya Mac", "• AC Power", "• AC電源", "• Mac 전원")
+        let batStr = hasBattery ? "\(batteryPercent)%" : L("AC Aktif ♥", "AC Active ♥", "AC接続 ♥", "AC 활성 ♥")
+
+        let cards: [(CGRect, String, String, CGFloat)] = [
+            (CGRect(x: area.minX, y: area.minY, width: cardW, height: cardH), "• CPU Mac", String(format: "%.0f%%", cpuPercent), cpuPercent / 100.0),
+            (CGRect(x: area.minX + cardW + colGap, y: area.minY, width: cardW, height: cardH), "• GPU Mac", gpuStr, gpuPercent / 100.0),
+            (CGRect(x: area.minX, y: area.minY + cardH + rowGap, width: cardW, height: cardH), "• RAM Mac", String(format: "%.1f/%.0fG (%d%%)", ramUsedGb, ramTotalGb, ramPercent), CGFloat(ramPercent) / 100.0),
+            (CGRect(x: area.minX + cardW + colGap, y: area.minY + cardH + rowGap, width: cardW, height: cardH), batTitle, batStr, CGFloat(batteryPercent) / 100.0)
+        ]
+
+        for (cr, title, val, frac) in cards {
+            fillRoundRect(ctx, cr, radius: 10, fill: th.cardBg.withFactor(alpha))
+            drawText(title, in: CGRect(x: cr.minX + 9, y: cr.minY + 4, width: cr.width * 0.52, height: 14), font: NSFont.systemFont(ofSize: 9.2, weight: .bold), color: th.textSecondary.withFactor(alpha))
+            drawText(val, in: CGRect(x: cr.minX + 9, y: cr.minY + 4, width: cr.width - 18, height: 14), font: NSFont.monospacedDigitSystemFont(ofSize: 9.4, weight: .bold), color: th.textPrimary.withFactor(alpha), align: .right)
+            drawProgressBar(ctx: ctx, th: th, r: CGRect(x: cr.minX + 9, y: cr.maxY - 9.5, width: cr.width - 18, height: 5), value: frac, alpha: alpha)
         }
 
         // Bottom OTA Update Bar

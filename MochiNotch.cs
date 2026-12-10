@@ -21,7 +21,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.7.0.0")]
+[assembly: AssemblyVersion("1.8.0.0")]
 
 namespace MochiNotch
 {
@@ -228,6 +228,69 @@ namespace MochiNotch
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool CloseHandle(IntPtr hObject);
+
+        // ---- Native Windows GPU Monitoring (PDH WDDM 2.0+ Universal NVIDIA/AMD/Intel + Optional NVML Temp) ----
+        public const uint PDH_FMT_DOUBLE = 0x00000200;
+        public const uint PDH_MORE_DATA = 0x800007D2;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct PDH_FMT_COUNTERVALUE_DOUBLE
+        {
+            public uint CStatus;
+            public double doubleValue;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct PDH_FMT_COUNTERVALUE_ITEM_W
+        {
+            public IntPtr szName;
+            public PDH_FMT_COUNTERVALUE_DOUBLE FmtValue;
+        }
+
+        [DllImport("pdh.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+        public static extern uint PdhOpenQueryW(string szDataSource, IntPtr dwUserData, out IntPtr phQuery);
+
+        [DllImport("pdh.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+        public static extern uint PdhAddEnglishCounterW(IntPtr hQuery, string szFullCounterPath, IntPtr dwUserData, out IntPtr phCounter);
+
+        [DllImport("pdh.dll", ExactSpelling = true)]
+        public static extern uint PdhCollectQueryData(IntPtr hQuery);
+
+        [DllImport("pdh.dll", ExactSpelling = true)]
+        public static extern uint PdhGetFormattedCounterArrayW(IntPtr hCounter, uint dwFormat, ref uint lpdwBufferSize, out uint lpdwItemCount, IntPtr ItemBuffer);
+
+        [DllImport("pdh.dll", ExactSpelling = true)]
+        public static extern uint PdhCloseQuery(IntPtr hQuery);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct NVML_UTILIZATION
+        {
+            public uint gpu;
+            public uint memory;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct NVML_MEMORY
+        {
+            public ulong total;
+            public ulong free;
+            public ulong used;
+        }
+
+        [DllImport("nvml.dll", EntryPoint = "nvmlInit_v2", ExactSpelling = true)]
+        public static extern int NvmlInit();
+
+        [DllImport("nvml.dll", EntryPoint = "nvmlDeviceGetHandleByIndex_v2", ExactSpelling = true)]
+        public static extern int NvmlDeviceGetHandleByIndex(uint index, out IntPtr device);
+
+        [DllImport("nvml.dll", EntryPoint = "nvmlDeviceGetUtilizationRates", ExactSpelling = true)]
+        public static extern int NvmlDeviceGetUtilizationRates(IntPtr device, out NVML_UTILIZATION utilization);
+
+        [DllImport("nvml.dll", EntryPoint = "nvmlDeviceGetTemperature", ExactSpelling = true)]
+        public static extern int NvmlDeviceGetTemperature(IntPtr device, int sensorType, out uint temp);
+
+        [DllImport("nvml.dll", EntryPoint = "nvmlDeviceGetMemoryInfo", ExactSpelling = true)]
+        public static extern int NvmlDeviceGetMemoryInfo(IntPtr device, out NVML_MEMORY memory);
 
         // ---- Windows Core Audio Peak Meter (real-time system playback detection, zero external DLLs) ----
         [ComImport]
@@ -574,7 +637,7 @@ namespace MochiNotch
         private const string SettingsRegKey = @"Software\MochiNotch";
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.7.0";
+        public const string AppVersionString = "1.8.0";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -670,8 +733,13 @@ namespace MochiNotch
         private string pomoLabel = "Fokus";
         private DateTime lastPomoTick = DateTime.UtcNow;
 
-        // System Stats
+        // System Stats (CPU, GPU, RAM, Battery)
         private float cpuPercent = 12f;
+        private volatile float gpuPercent = 0f;
+        private volatile float gpuVramUsedGb = 0f;
+        private volatile float gpuVramTotalGb = 0f;
+        private volatile int gpuTempCelsius = 0;
+        private Thread gpuMonitorThread;
         private float ramPercent = 45f;
         private float ramUsedGb = 7.2f;
         private float ramTotalGb = 16.0f;
@@ -872,6 +940,7 @@ namespace MochiNotch
             }
             StartBrowserTabScanner();
             StartMediaSessionScanner();
+            StartGpuMonitorThread();
             StartOtaBackgroundChecker();
 
             frameTimer = new System.Windows.Forms.Timer();
@@ -2912,6 +2981,230 @@ namespace MochiNotch
             RenderLayeredNotch(clientMouse, effectiveBrowserHide);
         }
 
+        private void StartGpuMonitorThread()
+        {
+            gpuMonitorThread = new Thread(GpuMonitorLoop);
+            gpuMonitorThread.IsBackground = true;
+            gpuMonitorThread.Start();
+        }
+
+        private void GpuMonitorLoop()
+        {
+            // Optional NVIDIA NVML initialization (zero-process GPU % + Temp °C + VRAM on NVIDIA GPUs)
+            bool nvmlReady = false;
+            bool nvmlTried = false;
+            IntPtr nvmlDev = IntPtr.Zero;
+
+            IntPtr hQuery = IntPtr.Zero;
+            IntPtr hUtilCounter = IntPtr.Zero;
+            IntPtr hVramCounter = IntPtr.Zero;
+            IntPtr itemBuf = IntPtr.Zero;
+            uint itemBufCap = 0;
+            int refreshCycles = 0;
+            Dictionary<string, double> engineSums = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+
+            try
+            {
+                while (!scannerStopping)
+                {
+                    if (!nvmlTried)
+                    {
+                        nvmlTried = true;
+                        try
+                        {
+                            if (NativeMethods.NvmlInit() == 0 &&
+                                NativeMethods.NvmlDeviceGetHandleByIndex(0, out nvmlDev) == 0 &&
+                                nvmlDev != IntPtr.Zero)
+                            {
+                                nvmlReady = true;
+                            }
+                        }
+                        catch
+                        {
+                            nvmlReady = false;
+                        }
+                    }
+
+                    float nvmlPct = -1f;
+                    float nvmlUsedGb = 0f;
+                    float nvmlTotalGb = 0f;
+                    int nvmlTemp = 0;
+
+                    if (nvmlReady && nvmlDev != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            NativeMethods.NVML_UTILIZATION util;
+                            if (NativeMethods.NvmlDeviceGetUtilizationRates(nvmlDev, out util) == 0 && util.gpu <= 100)
+                                nvmlPct = util.gpu;
+
+                            uint tempC;
+                            if (NativeMethods.NvmlDeviceGetTemperature(nvmlDev, 0, out tempC) == 0 && tempC > 0 && tempC < 130)
+                                nvmlTemp = (int)tempC;
+
+                            NativeMethods.NVML_MEMORY mem;
+                            if (NativeMethods.NvmlDeviceGetMemoryInfo(nvmlDev, out mem) == 0 && mem.total > 0)
+                            {
+                                nvmlUsedGb = (float)(mem.used / (1024.0 * 1024.0 * 1024.0));
+                                nvmlTotalGb = (float)(mem.total / (1024.0 * 1024.0 * 1024.0));
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+
+                    // Universal WDDM 2.0+ PDH GPU Engine & Dedicated VRAM counter (works on AMD, Intel, NVIDIA, Qualcomm!)
+                    float pdhPct = -1f;
+                    float pdhVramGb = 0f;
+                    try
+                    {
+                        if (hQuery == IntPtr.Zero || refreshCycles <= 0)
+                        {
+                            if (hQuery != IntPtr.Zero)
+                            {
+                                try { NativeMethods.PdhCloseQuery(hQuery); } catch { }
+                                hQuery = IntPtr.Zero;
+                            }
+                            hUtilCounter = IntPtr.Zero;
+                            hVramCounter = IntPtr.Zero;
+                            refreshCycles = 6; // Re-bind wildcard instances every ~12s so newly launched game PIDs are tracked!
+
+                            if (NativeMethods.PdhOpenQueryW(null, IntPtr.Zero, out hQuery) == 0 && hQuery != IntPtr.Zero)
+                            {
+                                NativeMethods.PdhAddEnglishCounterW(hQuery, @"\GPU Engine(*)\Utilization Percentage", IntPtr.Zero, out hUtilCounter);
+                                NativeMethods.PdhAddEnglishCounterW(hQuery, @"\GPU Adapter Memory(*)\Dedicated Usage", IntPtr.Zero, out hVramCounter);
+                                NativeMethods.PdhCollectQueryData(hQuery);
+                                for (int w = 0; w < 12 && !scannerStopping; w++)
+                                    Thread.Sleep(50);
+                            }
+                        }
+                        else
+                        {
+                            refreshCycles--;
+                        }
+
+                        if (hQuery != IntPtr.Zero && NativeMethods.PdhCollectQueryData(hQuery) == 0)
+                        {
+                            int itemStride = Marshal.SizeOf(typeof(NativeMethods.PDH_FMT_COUNTERVALUE_ITEM_W));
+
+                            if (hUtilCounter != IntPtr.Zero)
+                            {
+                                uint needed = itemBufCap;
+                                uint count;
+                                uint st = NativeMethods.PdhGetFormattedCounterArrayW(hUtilCounter, NativeMethods.PDH_FMT_DOUBLE, ref needed, out count, itemBuf);
+                                if (st == NativeMethods.PDH_MORE_DATA && needed > 0 && needed < 4 * 1024 * 1024)
+                                {
+                                    if (itemBuf != IntPtr.Zero) Marshal.FreeHGlobal(itemBuf);
+                                    itemBufCap = needed + 4096;
+                                    itemBuf = Marshal.AllocHGlobal((int)itemBufCap);
+                                    needed = itemBufCap;
+                                    st = NativeMethods.PdhGetFormattedCounterArrayW(hUtilCounter, NativeMethods.PDH_FMT_DOUBLE, ref needed, out count, itemBuf);
+                                }
+
+                                if (st == 0 && count > 0 && itemBuf != IntPtr.Zero)
+                                {
+                                    engineSums.Clear();
+                                    long baseAddr = itemBuf.ToInt64();
+                                    for (uint i = 0; i < count; i++)
+                                    {
+                                        IntPtr elemPtr = new IntPtr(baseAddr + (long)i * itemStride);
+                                        NativeMethods.PDH_FMT_COUNTERVALUE_ITEM_W item =
+                                            (NativeMethods.PDH_FMT_COUNTERVALUE_ITEM_W)Marshal.PtrToStructure(elemPtr, typeof(NativeMethods.PDH_FMT_COUNTERVALUE_ITEM_W));
+                                        if (item.FmtValue.CStatus <= 1 && item.FmtValue.doubleValue > 0.001 && item.szName != IntPtr.Zero)
+                                        {
+                                            string instName = Marshal.PtrToStringUni(item.szName);
+                                            if (!string.IsNullOrEmpty(instName))
+                                            {
+                                                int luidPos = instName.IndexOf("luid_", StringComparison.OrdinalIgnoreCase);
+                                                string engKey = (luidPos >= 0) ? instName.Substring(luidPos) : instName;
+                                                double curSum;
+                                                if (engineSums.TryGetValue(engKey, out curSum))
+                                                    engineSums[engKey] = curSum + item.FmtValue.doubleValue;
+                                                else
+                                                    engineSums[engKey] = item.FmtValue.doubleValue;
+                                            }
+                                        }
+                                    }
+
+                                    double maxEngine = 0.0;
+                                    foreach (KeyValuePair<string, double> kv in engineSums)
+                                    {
+                                        if (kv.Value > maxEngine) maxEngine = kv.Value;
+                                    }
+                                    pdhPct = (float)Math.Max(0.0, Math.Min(100.0, maxEngine));
+                                }
+                            }
+
+                            if (hVramCounter != IntPtr.Zero)
+                            {
+                                uint neededV = itemBufCap;
+                                uint countV;
+                                uint stV = NativeMethods.PdhGetFormattedCounterArrayW(hVramCounter, NativeMethods.PDH_FMT_DOUBLE, ref neededV, out countV, itemBuf);
+                                if (stV == NativeMethods.PDH_MORE_DATA && neededV > 0 && neededV < 4 * 1024 * 1024)
+                                {
+                                    if (itemBuf != IntPtr.Zero) Marshal.FreeHGlobal(itemBuf);
+                                    itemBufCap = neededV + 4096;
+                                    itemBuf = Marshal.AllocHGlobal((int)itemBufCap);
+                                    neededV = itemBufCap;
+                                    stV = NativeMethods.PdhGetFormattedCounterArrayW(hVramCounter, NativeMethods.PDH_FMT_DOUBLE, ref neededV, out countV, itemBuf);
+                                }
+
+                                if (stV == 0 && countV > 0 && itemBuf != IntPtr.Zero)
+                                {
+                                    double maxBytes = 0.0;
+                                    long baseAddr = itemBuf.ToInt64();
+                                    for (uint i = 0; i < countV; i++)
+                                    {
+                                        IntPtr elemPtr = new IntPtr(baseAddr + (long)i * itemStride);
+                                        NativeMethods.PDH_FMT_COUNTERVALUE_ITEM_W item =
+                                            (NativeMethods.PDH_FMT_COUNTERVALUE_ITEM_W)Marshal.PtrToStructure(elemPtr, typeof(NativeMethods.PDH_FMT_COUNTERVALUE_ITEM_W));
+                                        if (item.FmtValue.CStatus <= 1 && item.FmtValue.doubleValue > maxBytes)
+                                            maxBytes = item.FmtValue.doubleValue;
+                                    }
+                                    pdhVramGb = (float)(maxBytes / (1024.0 * 1024.0 * 1024.0));
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+
+                    float rawBestPct = Math.Max(nvmlPct, pdhPct);
+                    if (rawBestPct >= 0f)
+                    {
+                        gpuPercent = Math.Max(0f, Math.Min(100f, gpuPercent * 0.35f + rawBestPct * 0.65f));
+                    }
+                    if (nvmlTemp > 0)
+                        gpuTempCelsius = nvmlTemp;
+                    if (nvmlTotalGb > 0.1f)
+                    {
+                        gpuVramUsedGb = nvmlUsedGb;
+                        gpuVramTotalGb = nvmlTotalGb;
+                    }
+                    else if (pdhVramGb > 0.01f)
+                    {
+                        gpuVramUsedGb = pdhVramGb;
+                    }
+
+                    for (int s = 0; s < 20 && !scannerStopping; s++)
+                        Thread.Sleep(100);
+                }
+            }
+            finally
+            {
+                if (hQuery != IntPtr.Zero)
+                {
+                    try { NativeMethods.PdhCloseQuery(hQuery); } catch { }
+                }
+                if (itemBuf != IntPtr.Zero)
+                {
+                    try { Marshal.FreeHGlobal(itemBuf); } catch { }
+                }
+            }
+        }
+
         private void SampleSystemStats()
         {
             lastStatsSample = DateTime.UtcNow;
@@ -4181,53 +4474,83 @@ namespace MochiNotch
 
         private void DrawSystemStatsTab(Graphics g, NotchTheme th, RectangleF area, float alpha)
         {
-            using (GraphicsPath bg = BuildRoundRect(area, Px(14)))
-            using (SolidBrush bb = new SolidBrush(WithAlpha(th.CardBg, alpha)))
-            {
-                g.FillPath(bb, bg);
-            }
+            // Sleek 2x2 Hardware Monitor Grid (CPU, GPU, RAM, Battery/Power) + Bottom GitHub OTA Bar
+            float colGap = Px(6);
+            float rowGap = Px(4);
+            float cardW = (area.Width - colGap) * 0.5f;
+            float cardH = Px(32.5f);
 
-            float rowX = area.X + Px(14);
-            float rowW = area.Width - Px(28);
+            // 1. Top-Left: CPU
+            DrawStatMiniCard(g, th,
+                new RectangleF(area.X, area.Y, cardW, cardH),
+                L("• CPU", "• CPU", "• CPU", "• CPU"),
+                string.Format("{0:0}%", cpuPercent),
+                cpuPercent / 100f, alpha);
 
-            // Row 1: CPU
-            DrawCompactStatRow(g, th, rowX, area.Y + Px(6), rowW,
-                L("• Prosesor (CPU)", "• Processor (CPU)", "• プロセッサ (CPU)", "• 프로세서 (CPU)"),
-                string.Format("{0:0}%", cpuPercent), cpuPercent / 100f, alpha);
+            // 2. Top-Right: GPU (% + Temp °C or Dedicated VRAM)
+            float curGpu = gpuPercent;
+            int curTemp = gpuTempCelsius;
+            float vUsed = gpuVramUsedGb;
+            float vTot = gpuVramTotalGb;
+            string gpuVal;
+            if (curTemp > 0)
+                gpuVal = string.Format("{0:0}% • {1}°C", curGpu, curTemp);
+            else if (vTot > 0.5f)
+                gpuVal = string.Format("{0:0}% • {1:0.0}/{2:0}G", curGpu, vUsed, vTot);
+            else if (vUsed >= 0.1f)
+                gpuVal = string.Format("{0:0}% • {1:0.0}G", curGpu, vUsed);
+            else
+                gpuVal = string.Format("{0:0}%", curGpu);
 
-            // Row 2: RAM
-            DrawCompactStatRow(g, th, rowX, area.Y + Px(28), rowW,
-                L("• Memori (RAM)", "• Memory (RAM)", "• メモリ (RAM)", "• 메모리 (RAM)"),
-                string.Format("{0:0.0}/{1:0} GB ({2:0}%)", ramUsedGb, ramTotalGb, ramPercent), ramPercent / 100f, alpha);
+            DrawStatMiniCard(g, th,
+                new RectangleF(area.X + cardW + colGap, area.Y, cardW, cardH),
+                L("• GPU", "• GPU", "• GPU", "• GPU"),
+                gpuVal,
+                curGpu / 100f, alpha);
 
-            // Row 3: Battery / Power
+            // 3. Bottom-Left: RAM
+            DrawStatMiniCard(g, th,
+                new RectangleF(area.X, area.Y + cardH + rowGap, cardW, cardH),
+                L("• RAM", "• RAM", "• RAM", "• RAM"),
+                string.Format("{0:0.0}/{1:0}G ({2:0}%)", ramUsedGb, ramTotalGb, ramPercent),
+                ramPercent / 100f, alpha);
+
+            // 4. Bottom-Right: Battery / Power
             string batLabel = hasBattery
                 ? (batteryCharging
-                    ? L("• Baterai (Mengisi Daya)", "• Battery (Charging)", "• バッテリー (充電中)", "• 배터리 (충전 중)")
-                    : L("• Baterai Laptop", "• Laptop Battery", "• バッテリー", "• 노트북 배터리"))
-                : L("• Daya Listrik PC", "• AC Desktop Power", "• AC電源接続", "• PC 전원 연결");
+                    ? L("• Baterai ⚡", "• Battery ⚡", "• バッテリー ⚡", "• 배터리 ⚡")
+                    : L("• Baterai", "• Battery", "• バッテリー", "• 배터리"))
+                : L("• Daya PC", "• AC Power", "• AC電源", "• PC 전원");
             string batVal = hasBattery
                 ? (batteryPercent + "%")
-                : L("AC Aktif ♥", "AC Active ♥", "AC 接続中 ♥", "AC 활성 ♥");
-            DrawCompactStatRow(g, th, rowX, area.Y + Px(50), rowW,
+                : L("AC Aktif ♥", "AC Active ♥", "AC接続 ♥", "AC 활성 ♥");
+            DrawStatMiniCard(g, th,
+                new RectangleF(area.X + cardW + colGap, area.Y + cardH + rowGap, cardW, cardH),
                 batLabel, batVal, batteryPercent / 100f, alpha);
 
-            // Row 4: Version & GitHub OTA Auto-Update Bar
-            float otaY = area.Y + Px(73);
+            // 5. Bottom Full-Width Bar: Version & GitHub OTA Auto-Update
+            float otaY = area.Y + Px(73.5f);
+            RectangleF otaCardR = new RectangleF(area.X, otaY, area.Width, Px(24.5f));
+            using (GraphicsPath op = BuildRoundRect(otaCardR, Px(10)))
+            using (SolidBrush ob = new SolidBrush(WithAlpha(th.CardBg, alpha)))
+            {
+                g.FillPath(ob, op);
+            }
+
             string verStatus = otaUpdateAvailable
                 ? L("♥ Rilis Baru GitHub: v" + otaLatestVersion,
                     "♥ New GitHub Release: v" + otaLatestVersion,
                     "♥ 新リリース: v" + otaLatestVersion,
                     "♥ 새 릴리스: v" + otaLatestVersion)
-                : ("MochiNotch v" + AppVersionString + (otaCheckedOnce ? L(" • Terbaru ♥", " • Up to date ♥", " • 最新 ♥", " • 최신 ♥") : ""));
+                : ("MochiNotch v" + AppVersionString + (otaCheckedOnce ? L(" • Terbaru ♥", " • Up to date ♥", " • 最新 ♥", " • 최신 ♥") : " • GitHub OTA"));
 
-            using (Font vf = new Font("Segoe UI", 7.6f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font vf = new Font("Segoe UI", 7.5f, FontStyle.Bold, GraphicsUnit.Point))
             using (SolidBrush vb = new SolidBrush(WithAlpha(otaUpdateAvailable ? th.Accent : th.TextSecondary, alpha)))
             {
-                g.DrawString(verStatus, vf, vb, rowX, otaY + Px(3));
+                g.DrawString(verStatus, vf, vb, otaCardR.X + Px(10), otaCardR.Y + Px(5));
             }
 
-            RectangleF otaBtnR = new RectangleF(area.Right - Px(124), otaY, Px(110), Px(20));
+            RectangleF otaBtnR = new RectangleF(otaCardR.Right - Px(112), otaCardR.Y + Px(2.2f), Px(106), Px(20));
             hitZones.Add(new HitZone("btn_ota", otaBtnR));
             string otaBtnTxt;
             if (otaIsDownloading)
@@ -4239,20 +4562,28 @@ namespace MochiNotch
             else
                 otaBtnTxt = L("Cek Update OTA", "Check OTA", "更新確認", "업데이트 확인");
 
-            DrawActionButton(g, th, otaBtnR, otaBtnTxt, hoveredZoneId == "btn_ota", otaUpdateAvailable || otaIsDownloading, alpha, 7.3f);
+            DrawActionButton(g, th, otaBtnR, otaBtnTxt, hoveredZoneId == "btn_ota", otaUpdateAvailable || otaIsDownloading, alpha, 7.2f);
         }
 
-        private void DrawCompactStatRow(Graphics g, NotchTheme th, float x, float y, float w, string label, string val, float ratio, float alpha)
+        private void DrawStatMiniCard(Graphics g, NotchTheme th, RectangleF card, string label, string val, float ratio, float alpha)
         {
-            using (Font lf = new Font("Segoe UI", 7.6f, FontStyle.Bold, GraphicsUnit.Point))
-            using (SolidBrush lb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
-            using (SolidBrush vb = new SolidBrush(WithAlpha(th.Accent, alpha)))
+            using (GraphicsPath cp = BuildRoundRect(card, Px(10)))
+            using (SolidBrush cb = new SolidBrush(WithAlpha(th.CardBg, alpha)))
             {
-                g.DrawString(label, lf, lb, x, y);
-                SizeF vs = g.MeasureString(val, lf);
-                g.DrawString(val, lf, vb, x + w - vs.Width, y);
+                g.FillPath(cb, cp);
             }
-            DrawCuteProgressBar(g, th, new RectangleF(x, y + Px(14), w, Px(5.2f)), ratio, alpha);
+
+            float padX = card.X + Px(9);
+            float innerW = card.Width - Px(18);
+            using (Font lf = new Font("Segoe UI", 7.4f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush lb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
+            using (SolidBrush vb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+            {
+                g.DrawString(label, lf, lb, padX, card.Y + Px(4.5f));
+                SizeF vs = g.MeasureString(val, lf);
+                g.DrawString(val, lf, vb, padX + innerW - vs.Width, card.Y + Px(4.5f));
+            }
+            DrawCuteProgressBar(g, th, new RectangleF(padX, card.Bottom - Px(9.5f), innerW, Px(5f)), ratio, alpha);
         }
 
         private void DrawCuteProgressBar(Graphics g, NotchTheme th, RectangleF rect, float ratio, float alpha)
