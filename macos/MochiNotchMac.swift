@@ -2,6 +2,8 @@ import Cocoa
 import QuartzCore
 import IOKit
 import IOKit.ps
+import CoreWLAN
+import IOBluetooth
 import Darwin
 
 // ============================================================================
@@ -16,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.8.0"
+let AppVersionString = "1.9.0"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -26,6 +28,16 @@ enum NotchTab: Int {
     case files = 2
     case focus = 3
     case system = 4
+}
+
+enum HardwareEventKind: Int {
+    case none = 0
+    case chargerPlugged = 1
+    case chargerUnplugged = 2
+    case wifiConnected = 3
+    case wifiDisconnected = 4
+    case bluetoothConnected = 5
+    case bluetoothDisconnected = 6
 }
 
 struct NotchTheme {
@@ -305,6 +317,18 @@ final class MochiNotchController: NSObject {
     var prevCpuTicks: (UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0)
     var lastStatsSample: Date = .distantPast
 
+    // Hardware Status Event Toast Animation (Charging, Wi-Fi, Bluetooth)
+    let hwEventLock = NSLock()
+    var pendingHwEvents: [(HardwareEventKind, String)] = []
+    var activeHwEventKind: HardwareEventKind = .none
+    var activeHwEventTitle: String = ""
+    var activeHwEventSub: String = ""
+    var activeHwEventBadge: String = ""
+    var activeHwEventColor: NSColor = rgba(78, 236, 152)
+    var hwEventTimer: CGFloat = 0
+    var hwEventElapsed: CGFloat = 0
+    let hwEventDurationSec: CGFloat = 3.6
+
     // Live Now Playing & Audio Waveform
     let mediaLock = NSLock()
     var nowPlayingTitle: String = ""
@@ -452,6 +476,7 @@ final class MochiNotchController: NSObject {
         )
 
         startMediaAndTimelineScanner()
+        startConnectivityWatcher()
         startOtaBackgroundChecker()
 
         frameTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
@@ -624,6 +649,26 @@ final class MochiNotchController: NSObject {
         romaItem.state = preferRomanizedLyrics ? .on : .off
         menu.addItem(romaItem)
 
+        // Preview Status Animations submenu
+        let animItem = NSMenuItem(title: L("✦ Tes Animasi Status (Charger / Wi-Fi / BT)", "✦ Preview Status Animations (Power / Wi-Fi / BT)", "✦ ステータス通知アニメをテスト", "✦ 상태 알림 애니메이션 미리보기"), action: nil, keyEquivalent: "")
+        let animSub = NSMenu()
+        let animChoices: [(String, Int)] = [
+            (L("⚡ Charger Dipasang (Plug In)", "⚡ Charger Plugged In", "⚡ 充電器を接続", "⚡ 충전기 연결됨"), HardwareEventKind.chargerPlugged.rawValue),
+            (L("• Charger Dilepas (Unplug)", "• Charger Unplugged", "• 充電器を取り外し", "• 충전기 분리됨"), HardwareEventKind.chargerUnplugged.rawValue),
+            (L("• Wi-Fi Tersambung (Connect)", "• Wi-Fi Connected", "• Wi-Fi 接続", "• Wi-Fi 연결됨"), HardwareEventKind.wifiConnected.rawValue),
+            (L("× Wi-Fi Terputus (Disconnect)", "× Wi-Fi Disconnected", "× Wi-Fi 切断", "× Wi-Fi 연결 끊김"), HardwareEventKind.wifiDisconnected.rawValue),
+            (L("• Bluetooth Tersambung (Connect)", "• Bluetooth Connected", "• Bluetooth 接続", "• Bluetooth 연결됨"), HardwareEventKind.bluetoothConnected.rawValue),
+            (L("× Bluetooth Terputus (Disconnect)", "× Bluetooth Disconnected", "× Bluetooth 切断", "× Bluetooth 연결 해제"), HardwareEventKind.bluetoothDisconnected.rawValue)
+        ]
+        for (lbl, tagVal) in animChoices {
+            let sub = NSMenuItem(title: lbl, action: #selector(menuPreviewHwAnim(_:)), keyEquivalent: "")
+            sub.target = self
+            sub.tag = tagVal
+            animSub.addItem(sub)
+        }
+        animItem.submenu = animSub
+        menu.addItem(animItem)
+
         // Monitor & Startup
         let posItem = NSMenuItem(title: L("• Posisi & Layar", "• Position & Display", "• 位置とディスプレイ", "• 위치 및 모니터"), action: nil, keyEquivalent: "")
         let posSub = NSMenu()
@@ -719,6 +764,20 @@ final class MochiNotchController: NSObject {
         preferRomanizedLyrics.toggle()
         saveSettings()
         rebuildStatusMenu()
+    }
+
+    @objc private func menuPreviewHwAnim(_ sender: NSMenuItem) {
+        guard let kind = HardwareEventKind(rawValue: sender.tag) else { return }
+        let detail: String
+        switch kind {
+        case .chargerPlugged, .chargerUnplugged: detail = "\(batteryPercent)%"
+        case .wifiConnected: detail = "Wi-Fi 5G"
+        case .bluetoothConnected, .bluetoothDisconnected: detail = "AirPods"
+        default: detail = ""
+        }
+        isHiddenToMenuBar = false
+        panel.orderFrontRegardless()
+        triggerHardwareEventToast(kind: kind, detail: detail)
     }
 
     @objc private func menuResetPosition() {
@@ -942,6 +1001,21 @@ final class MochiNotchController: NSObject {
             rebuildStatusMenu()
         }
 
+        // Dequeue Hardware Status Events (Charging Plug/Unplug, Wi-Fi Connect/Disconnect, Bluetooth Connect/Disconnect)
+        var nextHw: (HardwareEventKind, String)? = nil
+        hwEventLock.lock()
+        if !pendingHwEvents.isEmpty && hwEventTimer <= hwEventDurationSec - 0.65 {
+            nextHw = pendingHwEvents.removeFirst()
+        }
+        hwEventLock.unlock()
+        if let (k, det) = nextHw {
+            triggerHardwareEventToast(kind: k, detail: det)
+        }
+        if hwEventTimer > 0 {
+            hwEventTimer = max(0, hwEventTimer - dt)
+            hwEventElapsed += dt
+        }
+
         let mouseScreen = NSEvent.mouseLocation
         localMouse = screenToFlippedLocal(mouseScreen)
         let inside = isCursorInsideActiveNotch()
@@ -988,6 +1062,9 @@ final class MochiNotchController: NSObject {
         if isExpanded {
             targetW = 456
             targetH = 232
+        } else if hwEventTimer > 0 {
+            targetW = max(384, minNotchW + 124)
+            targetH = 55
         } else if isHovering {
             targetW = max(316, minNotchW + 46)
             targetH = 48
@@ -1002,8 +1079,8 @@ final class MochiNotchController: NSObject {
             targetH = 38
         }
 
-        let stiffness: CGFloat = autoExpandedByDragApproach ? 0.34 : (isExpanded ? 0.20 : 0.22)
-        let damping: CGFloat = autoExpandedByDragApproach ? 0.70 : (isExpanded ? 0.72 : 0.74)
+        let stiffness: CGFloat = autoExpandedByDragApproach ? 0.34 : ((hwEventTimer > 0 && !isExpanded) ? 0.27 : (isExpanded ? 0.20 : 0.22))
+        let damping: CGFloat = autoExpandedByDragApproach ? 0.70 : ((hwEventTimer > 0 && !isExpanded) ? 0.72 : (isExpanded ? 0.72 : 0.74))
         velW = (velW + (targetW - curW) * stiffness) * damping
         velH = (velH + (targetH - curH) * stiffness) * damping
         curW += velW
@@ -2684,11 +2761,12 @@ final class MochiNotchController: NSObject {
         }
         ctx.restoreGState()
 
-        // Glowing rim border
+        // Glowing rim border (tints dynamically with Hardware Status Event color!)
         ctx.saveGState()
         ctx.addPath(mainPath)
-        ctx.setStrokeColor(th.borderGlow.cgColor)
-        ctx.setLineWidth(1.4)
+        let rimColor = (hwEventTimer > 0) ? activeHwEventColor.withFactor(0.88) : th.borderGlow
+        ctx.setStrokeColor(rimColor.cgColor)
+        ctx.setLineWidth(hwEventTimer > 0 ? 1.7 : 1.4)
         ctx.strokePath()
 
         // Hide top y=0 seam so it merges into top Mac screen bezel
@@ -2763,6 +2841,11 @@ final class MochiNotchController: NSObject {
         let left = cx - w * 0.5
         let right = cx + w * 0.5
         let midY = h * 0.52
+
+        if hwEventTimer > 0 && !isExpanded && w > 270 {
+            drawHardwareEventToastCompact(ctx: ctx, th: th, left: left, right: right, w: w, h: h, alpha: alpha)
+            return
+        }
 
         drawKawaiiMascot(ctx: ctx, cx: left + 28, cy: midY + 2, radius: 13.5, alpha: alpha)
 
@@ -2893,8 +2976,17 @@ final class MochiNotchController: NSObject {
 
         let bubbleRect = CGRect(x: infoLeft, y: 39, width: max(100, right - infoLeft), height: 37)
         hitZones.append(HitZone(id: "speech", rect: bubbleRect))
-        fillRoundRect(ctx, bubbleRect, radius: 11, fill: (hoveredZoneId == "speech" ? th.cardHover : th.cardBg).withFactor(alpha), stroke: th.accent.withFactor(alpha * 0.3))
-        drawText(speechText, in: bubbleRect.insetBy(dx: 9, dy: 2), font: NSFont.systemFont(ofSize: 10.6), color: th.textPrimary.withFactor(alpha))
+        if hwEventTimer > 0 && activeHwEventKind != .none {
+            fillRoundRect(ctx, bubbleRect, radius: 11, fill: activeHwEventColor.withFactor(0.18 * alpha), stroke: activeHwEventColor.withFactor(0.78 * alpha), lineWidth: 1.3)
+            drawHardwareEventVectorIcon(ctx: ctx, kind: activeHwEventKind, cx: bubbleRect.minX + 20, cy: bubbleRect.midY, r: 12.5, col: activeHwEventColor, elapsed: hwEventElapsed, alpha: alpha)
+            let tx = bubbleRect.minX + 38
+            let tw = max(40, bubbleRect.maxX - tx - 8)
+            drawText(activeHwEventTitle, in: CGRect(x: tx, y: bubbleRect.minY + 3, width: tw, height: 16), font: NSFont.systemFont(ofSize: 10.4, weight: .bold), color: th.textPrimary.withFactor(alpha))
+            drawText(activeHwEventSub, in: CGRect(x: tx, y: bubbleRect.minY + 19, width: tw, height: 14), font: NSFont.systemFont(ofSize: 9.2, weight: .semibold), color: activeHwEventColor.withFactor(alpha))
+        } else {
+            fillRoundRect(ctx, bubbleRect, radius: 11, fill: (hoveredZoneId == "speech" ? th.cardHover : th.cardBg).withFactor(alpha), stroke: th.accent.withFactor(alpha * 0.3))
+            drawText(speechText, in: bubbleRect.insetBy(dx: 9, dy: 2), font: NSFont.systemFont(ofSize: 10.6), color: th.textPrimary.withFactor(alpha))
+        }
 
         // 5 Localized Tabs
         let fileTitle = !droppedFiles.isEmpty
@@ -3393,6 +3485,334 @@ final class MochiNotchController: NSObject {
         for p in particles {
             let a = max(0, min(1, 1.0 - (p.life / p.maxLife)))
             drawText(p.symbol, in: CGRect(x: p.x, y: p.y, width: 24, height: 20), font: NSFont.systemFont(ofSize: p.size, weight: .bold), color: p.color.withFactor(a))
+        }
+    }
+
+    // MARK: - 60 FPS Hardware Status Event Animations & Connectivity Watcher (macOS)
+    private func enqueueHardwareEvent(_ kind: HardwareEventKind, detail: String) {
+        hwEventLock.lock()
+        if pendingHwEvents.count < 6 {
+            pendingHwEvents.append((kind, detail))
+        }
+        hwEventLock.unlock()
+    }
+
+    func triggerHardwareEventToast(kind: HardwareEventKind, detail: String) {
+        activeHwEventKind = kind
+        hwEventTimer = hwEventDurationSec
+        hwEventElapsed = 0
+
+        let positive = (kind == .chargerPlugged || kind == .wifiConnected || kind == .bluetoothConnected)
+        if positive {
+            happyTimer = 2.0
+            triggerPetBounce(0.36)
+        } else {
+            triggerPetBounce(0.24)
+        }
+
+        switch kind {
+        case .chargerPlugged:
+            activeHwEventColor = rgba(78, 236, 152)
+            activeHwEventBadge = "\(batteryPercent)%"
+            activeHwEventTitle = L("Mengisi Daya • \(batteryPercent)% ⚡", "Charging • \(batteryPercent)% ⚡", "充電中 • \(batteryPercent)% ⚡", "충전 중 • \(batteryPercent)% ⚡")
+            activeHwEventSub = L("Adaptor Daya Mac Tersambung ♥", "Mac Power Adapter Connected ♥", "電源アダプタ接続完了 ♥", "전원 어댑터 연결됨 ♥")
+            spawnColoredBurst(color: activeHwEventColor, symbol: "✦", count: 8)
+        case .chargerUnplugged:
+            activeHwEventColor = rgba(255, 184, 88)
+            activeHwEventBadge = "\(batteryPercent)%"
+            activeHwEventTitle = L("Charger Dilepas • \(batteryPercent)%", "Unplugged • \(batteryPercent)%", "電源オフ • \(batteryPercent)%", "충전기 분리됨 • \(batteryPercent)%")
+            activeHwEventSub = L("Beralih ke Baterai Mac", "Running on Mac Battery", "バッテリー駆動に切替", "배터리 모드로 전환")
+            spawnColoredBurst(color: activeHwEventColor, symbol: "•", count: 5)
+        case .wifiConnected:
+            activeHwEventColor = rgba(88, 206, 255)
+            activeHwEventBadge = "ON"
+            activeHwEventTitle = L("Wi-Fi Tersambung", "Wi-Fi Connected", "Wi-Fi 接続完了", "Wi-Fi 연결됨")
+            activeHwEventSub = (detail.isEmpty ? "Wi-Fi" : detail) + L(" • Online ♥", " • Online ♥", " • オンライン ♥", " • 온라인 ♥")
+            spawnColoredBurst(color: activeHwEventColor, symbol: "✦", count: 7)
+        case .wifiDisconnected:
+            activeHwEventColor = rgba(255, 118, 144)
+            activeHwEventBadge = "OFF"
+            activeHwEventTitle = L("Wi-Fi Terputus", "Wi-Fi Disconnected", "Wi-Fi 切断", "Wi-Fi 연결 끊김")
+            activeHwEventSub = L("Koneksi Nirkabel Terputus", "Wireless Network Offline", "ワイヤレス接続オフ", "무선 네트워크 오프라인")
+            spawnColoredBurst(color: activeHwEventColor, symbol: "•", count: 5)
+        case .bluetoothConnected:
+            activeHwEventColor = rgba(124, 166, 255)
+            activeHwEventBadge = "BT"
+            activeHwEventTitle = L("Bluetooth Tersambung", "Bluetooth Connected", "Bluetooth 接続完了", "Bluetooth 연결됨")
+            activeHwEventSub = (detail.isEmpty ? "Bluetooth" : detail) + " ♥"
+            spawnColoredBurst(color: activeHwEventColor, symbol: "✦", count: 7)
+        case .bluetoothDisconnected:
+            activeHwEventColor = rgba(255, 130, 164)
+            activeHwEventBadge = "OFF"
+            activeHwEventTitle = L("Bluetooth Terputus", "Bluetooth Disconnected", "Bluetooth 切断", "Bluetooth 연결 해제")
+            activeHwEventSub = detail.isEmpty ? L("Perangkat Bluetooth Lepas", "Bluetooth Device Disconnected", "デバイス切断", "기기 연결 해제됨") : detail
+            spawnColoredBurst(color: activeHwEventColor, symbol: "•", count: 5)
+        case .none:
+            break
+        }
+
+        setSpeech("\(activeHwEventTitle) — \(activeHwEventSub)")
+    }
+
+    private func spawnColoredBurst(color: NSColor, symbol: String, count: Int) {
+        let cx = canvasW * 0.5
+        let baseY: CGFloat = isExpanded ? 54 : 26
+        for _ in 0..<count {
+            particles.append(FloatingParticle(
+                x: cx + CGFloat.random(in: -80...80),
+                y: baseY + CGFloat.random(in: -6...6),
+                vx: CGFloat.random(in: -28...28),
+                vy: CGFloat.random(in: -44 ... -18),
+                maxLife: CGFloat.random(in: 0.9...1.5),
+                symbol: symbol,
+                color: color,
+                size: CGFloat.random(in: 9...12.5)
+            ))
+        }
+    }
+
+    private func drawHardwareEventToastCompact(ctx: CGContext, th: NotchTheme, left: CGFloat, right: CGFloat, w: CGFloat, h: CGFloat, alpha: CGFloat) {
+        let midY = h * 0.50
+        let popIn = min(1.0, hwEventElapsed / 0.24)
+        let fadeOut = min(1.0, hwEventTimer / 0.25)
+        let effAlpha = alpha * min(popIn, fadeOut)
+        guard effAlpha > 0.02 else { return }
+
+        drawKawaiiMascot(ctx: ctx, cx: left + 28, cy: midY + 1, radius: 14.5, alpha: effAlpha)
+        let iconCX = left + 68
+        drawHardwareEventVectorIcon(ctx: ctx, kind: activeHwEventKind, cx: iconCX, cy: midY, r: 15.5, col: activeHwEventColor, elapsed: hwEventElapsed, alpha: effAlpha)
+
+        let badgeW: CGFloat = 44
+        let pillR = CGRect(x: right - badgeW - 14, y: midY - 10.5, width: badgeW, height: 21)
+        fillRoundRect(ctx, pillR, radius: 10, fill: activeHwEventColor.withFactor(0.20 * effAlpha), stroke: activeHwEventColor.withFactor(0.68 * effAlpha))
+        drawText(activeHwEventBadge, in: pillR, font: NSFont.systemFont(ofSize: 9.8, weight: .bold), color: activeHwEventColor.withFactor(effAlpha), align: .center)
+
+        let txtX = iconCX + 22
+        let txtW = max(60, pillR.minX - txtX - 8)
+        let slideY = (1.0 - (1.0 - pow(1.0 - popIn, 3.0))) * 5.0
+        drawText(activeHwEventTitle, in: CGRect(x: txtX, y: midY - 15 + slideY, width: txtW, height: 16), font: NSFont.systemFont(ofSize: 11.0, weight: .bold), color: th.textPrimary.withFactor(effAlpha))
+        drawText(activeHwEventSub, in: CGRect(x: txtX, y: midY + 1 + slideY, width: txtW, height: 15), font: NSFont.systemFont(ofSize: 9.3, weight: .semibold), color: activeHwEventColor.withFactor(effAlpha * 0.92))
+
+        let remainFrac = max(0, min(1, hwEventTimer / hwEventDurationSec))
+        let barW = max(30, (w - 46)) * remainFrac
+        if barW > 2 {
+            ctx.setFillColor(activeHwEventColor.withFactor(effAlpha * 0.85).cgColor)
+            ctx.fill(CGRect(x: left + 23, y: h - 3.8, width: barW, height: 2.2))
+        }
+    }
+
+    private func drawHardwareEventVectorIcon(ctx: CGContext, kind: HardwareEventKind, cx origCX: CGFloat, cy: CGFloat, r: CGFloat, col: NSColor, elapsed: CGFloat, alpha: CGFloat) {
+        let isDisconnect = (kind == .chargerUnplugged || kind == .wifiDisconnected || kind == .bluetoothDisconnected)
+        let shakeX: CGFloat = isDisconnect ? (exp(-elapsed * 4.5) * sin(elapsed * 30.0) * 3.2) : 0
+        let pulse: CGFloat = isDisconnect ? 1.0 : (1.0 + 0.08 * sin(elapsed * 7.5))
+        let cx = origCX + shakeX
+
+        ctx.saveGState()
+        if !isDisconnect {
+            let halo = (elapsed * 1.4).truncatingRemainder(dividingBy: 1.0)
+            let hr = r * (0.95 + 0.42 * halo)
+            ctx.setStrokeColor(col.withFactor(alpha * (1.0 - halo) * 0.55).cgColor)
+            ctx.setLineWidth(1.4)
+            ctx.strokeEllipse(in: CGRect(x: cx - hr, y: cy - hr, width: hr * 2, height: hr * 2))
+        }
+
+        let cr = r * pulse
+        ctx.setFillColor(col.withFactor(0.22 * alpha).cgColor)
+        ctx.fillEllipse(in: CGRect(x: cx - cr, y: cy - cr, width: cr * 2, height: cr * 2))
+        ctx.setStrokeColor(col.withFactor(0.84 * alpha).cgColor)
+        ctx.setLineWidth(1.3)
+        ctx.strokeEllipse(in: CGRect(x: cx - cr, y: cy - cr, width: cr * 2, height: cr * 2))
+
+        if kind == .chargerPlugged || kind == .chargerUnplugged {
+            let bw = r * 1.02
+            let bh = r * 0.58
+            let bat = CGRect(x: cx - bw * 0.54, y: cy - bh * 0.5, width: bw, height: bh)
+            ctx.setStrokeColor(rgba(255, 255, 255, 0.92 * alpha).cgColor)
+            ctx.setLineWidth(1.35)
+            ctx.stroke(bat)
+            ctx.setFillColor(rgba(255, 255, 255, 0.88 * alpha).cgColor)
+            ctx.fill(CGRect(x: bat.maxX + 1.0, y: cy - bh * 0.24, width: 2.0, height: bh * 0.48))
+
+            let targetFill = max(0.15, min(1.0, CGFloat(batteryPercent) / 100.0))
+            let animFill = (kind == .chargerPlugged)
+                ? targetFill * min(1.0, 0.25 + (elapsed * 1.15).truncatingRemainder(dividingBy: 0.95))
+                : targetFill
+            let innerW = max(2, bat.width - 3.2) * min(1.0, animFill)
+            ctx.setFillColor(col.withFactor(0.95 * alpha).cgColor)
+            ctx.fill(CGRect(x: bat.minX + 1.6, y: bat.minY + 1.6, width: innerW, height: max(1, bat.height - 3.2)))
+
+            if kind == .chargerPlugged {
+                let bolt = CGMutablePath()
+                bolt.move(to: CGPoint(x: cx + r * 0.08, y: cy - r * 0.48))
+                bolt.addLine(to: CGPoint(x: cx - r * 0.24, y: cy + r * 0.04))
+                bolt.addLine(to: CGPoint(x: cx - r * 0.01, y: cy + r * 0.04))
+                bolt.addLine(to: CGPoint(x: cx - r * 0.12, y: cy + r * 0.50))
+                bolt.addLine(to: CGPoint(x: cx + r * 0.24, y: cy - r * 0.04))
+                bolt.addLine(to: CGPoint(x: cx + r * 0.01, y: cy - r * 0.04))
+                bolt.closeSubpath()
+                ctx.addPath(bolt)
+                ctx.setFillColor(rgba(255, 238, 150, alpha).cgColor)
+                ctx.fillPath()
+            }
+        } else if kind == .wifiConnected || kind == .wifiDisconnected {
+            let baseY = cy + r * 0.36
+            ctx.setFillColor(rgba(255, 255, 255, 0.95 * alpha).cgColor)
+            ctx.fillEllipse(in: CGRect(x: cx - 2, y: baseY - 2, width: 4, height: 4))
+
+            let ripple = (elapsed * 2.8).truncatingRemainder(dividingBy: 3.4)
+            ctx.setLineWidth(1.55)
+            ctx.setLineCap(.round)
+            for arc in 1...3 {
+                let ar = r * (0.26 * CGFloat(arc))
+                let glow: CGFloat = (kind == .wifiConnected)
+                    ? max(0.28, min(1.0, 1.15 - abs(ripple - CGFloat(arc)) * 0.65))
+                    : 0.36
+                ctx.setStrokeColor(rgba(255, 255, 255, alpha * glow).cgColor)
+                // Flipped coordinates: -138 deg to -42 deg is upward dome
+                ctx.addArc(center: CGPoint(x: cx, y: baseY), radius: ar, startAngle: -2.40, endAngle: -0.74, clockwise: false)
+                ctx.strokePath()
+            }
+
+            if kind == .wifiDisconnected {
+                let sp = min(1.0, elapsed / 0.25)
+                ctx.setStrokeColor(col.withFactor(alpha).cgColor)
+                ctx.setLineWidth(1.9)
+                ctx.move(to: CGPoint(x: cx - r * 0.45, y: cy - r * 0.42))
+                ctx.addLine(to: CGPoint(x: cx - r * 0.45 + r * 0.90 * sp, y: cy - r * 0.42 + r * 0.84 * sp))
+                ctx.strokePath()
+            }
+        } else if kind == .bluetoothConnected || kind == .bluetoothDisconnected {
+            let rh = r * 0.56
+            let rw = r * 0.34
+            let rune = CGMutablePath()
+            rune.move(to: CGPoint(x: cx - rw * 0.85, y: cy - rh * 0.52))
+            rune.addLine(to: CGPoint(x: cx + rw, y: cy + rh * 0.50))
+            rune.addLine(to: CGPoint(x: cx, y: cy + rh))
+            rune.addLine(to: CGPoint(x: cx, y: cy - rh))
+            rune.addLine(to: CGPoint(x: cx + rw, y: cy - rh * 0.50))
+            rune.addLine(to: CGPoint(x: cx - rw * 0.85, y: cy + rh * 0.52))
+
+            ctx.addPath(rune)
+            ctx.setStrokeColor(rgba(255, 255, 255, alpha * (isDisconnect ? 0.52 : 0.96)).cgColor)
+            ctx.setLineWidth(1.5)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            ctx.strokePath()
+
+            if kind == .bluetoothConnected {
+                let wp = 0.45 + 0.55 * abs(sin(elapsed * 6.5))
+                let wr = r * 0.62
+                ctx.setStrokeColor(col.withFactor(alpha * wp).cgColor)
+                ctx.setLineWidth(1.35)
+                ctx.addArc(center: CGPoint(x: cx, y: cy), radius: wr, startAngle: -0.65, endAngle: 0.65, clockwise: false)
+                ctx.strokePath()
+                ctx.addArc(center: CGPoint(x: cx, y: cy), radius: wr, startAngle: 2.49, endAngle: 3.79, clockwise: false)
+                ctx.strokePath()
+            } else {
+                let bx = cx + r * 0.42
+                let by = cy + r * 0.36
+                ctx.setStrokeColor(col.withFactor(alpha).cgColor)
+                ctx.setLineWidth(1.8)
+                ctx.move(to: CGPoint(x: bx - 2.5, y: by - 2.5))
+                ctx.addLine(to: CGPoint(x: bx + 2.5, y: by + 2.5))
+                ctx.move(to: CGPoint(x: bx + 2.5, y: by - 2.5))
+                ctx.addLine(to: CGPoint(x: bx - 2.5, y: by + 2.5))
+                ctx.strokePath()
+            }
+        }
+        ctx.restoreGState()
+    }
+
+    private func startConnectivityWatcher() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var baselineSet = false
+            var prevOnAC = false
+            var prevHasBat = false
+            var prevWifi = false
+            var wifiDownTicks = 0
+            var prevBtRadio = false
+            var prevBtDevices: [String: String] = [:]
+
+            Thread.sleep(forTimeInterval: 1.0)
+
+            while let self = self, !self.stoppingBg {
+                // 1. Charger AC Plug / Unplug via IOKit Power Sources
+                var curHasBat = false
+                var curOnAC = false
+                if let snap = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+                   let list = IOPSCopyPowerSourcesList(snap)?.takeRetainedValue() as? [CFTypeRef] {
+                    for ps in list {
+                        if let desc = IOPSGetPowerSourceDescription(snap, ps)?.takeUnretainedValue() as? [String: Any],
+                           let maxCap = desc[kIOPSMaxCapacityKey as String] as? Int, maxCap > 0 {
+                            curHasBat = true
+                            let state = desc[kIOPSPowerSourceStateKey as String] as? String
+                            curOnAC = (state == (kIOPSACPowerValue as String))
+                            break
+                        }
+                    }
+                }
+
+                // 2. Wi-Fi Connect / Disconnect via CoreWLAN
+                let iface = CWWiFiClient.shared().interface()
+                let curWifi = (iface?.powerOn() == true) && (iface?.wlanChannel() != nil)
+                let curSsid = iface?.ssid() ?? "Wi-Fi"
+
+                // 3. Bluetooth Radio & Connected Devices via IOBluetooth
+                let curBtRadio = (IOBluetoothHostController.default()?.powerState.rawValue == 1)
+                var curBtDevices: [String: String] = [:]
+                if curBtRadio, let paired = IOBluetoothDevice.pairedDevices() {
+                    for case let dev as IOBluetoothDevice in paired where dev.isConnected() {
+                        let key = dev.addressString ?? dev.name ?? "bt"
+                        let name = dev.name ?? dev.nameOrAddress ?? "Bluetooth"
+                        curBtDevices[key] = name
+                    }
+                }
+
+                if !baselineSet {
+                    prevHasBat = curHasBat
+                    prevOnAC = curOnAC
+                    prevWifi = curWifi
+                    prevBtRadio = curBtRadio
+                    prevBtDevices = curBtDevices
+                    baselineSet = true
+                } else {
+                    if curHasBat && prevHasBat && curOnAC != prevOnAC {
+                        prevOnAC = curOnAC
+                        self.sampleSystemStats()
+                        self.enqueueHardwareEvent(curOnAC ? .chargerPlugged : .chargerUnplugged, detail: "\(self.batteryPercent)%")
+                    }
+
+                    if curWifi && !prevWifi {
+                        wifiDownTicks = 0
+                        prevWifi = true
+                        self.enqueueHardwareEvent(.wifiConnected, detail: curSsid)
+                    } else if !curWifi && prevWifi {
+                        wifiDownTicks += 1
+                        if wifiDownTicks >= 2 {
+                            wifiDownTicks = 0
+                            prevWifi = false
+                            self.enqueueHardwareEvent(.wifiDisconnected, detail: "")
+                        }
+                    } else {
+                        wifiDownTicks = 0
+                    }
+
+                    if let newDev = curBtDevices.first(where: { prevBtDevices[$0.key] == nil }) {
+                        self.enqueueHardwareEvent(.bluetoothConnected, detail: newDev.value)
+                    } else if let lostDev = prevBtDevices.first(where: { curBtDevices[$0.key] == nil }) {
+                        self.enqueueHardwareEvent(.bluetoothDisconnected, detail: lostDev.value)
+                    } else if curBtRadio != prevBtRadio {
+                        self.enqueueHardwareEvent(
+                            curBtRadio ? .bluetoothConnected : .bluetoothDisconnected,
+                            detail: curBtRadio ? "Bluetooth ON" : "Bluetooth OFF"
+                        )
+                    }
+                    prevBtRadio = curBtRadio
+                    prevBtDevices = curBtDevices
+                }
+
+                Thread.sleep(forTimeInterval: 1.2)
+            }
         }
     }
 

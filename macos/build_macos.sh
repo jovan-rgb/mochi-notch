@@ -2,7 +2,7 @@
 set -euo pipefail
 
 APP_NAME="MochiNotch"
-APP_VERSION="${APP_VERSION:-1.8.0}"
+APP_VERSION="${APP_VERSION:-1.9.0}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/build_macos_tmp"
 APP_BUNDLE="$ROOT_DIR/${APP_NAME}.app"
@@ -31,13 +31,13 @@ iconutil -c icns "$ICONSET" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 echo "==> [2/5] Compiling Universal macOS Binary (arm64 Apple Silicon + x86_64 Intel)..."
 swiftc -O -swift-version 5 \
   -target arm64-apple-macos12.0 \
-  -framework Cocoa -framework QuartzCore -framework IOKit \
+  -framework Cocoa -framework QuartzCore -framework IOKit -framework CoreWLAN -framework IOBluetooth \
   "$ROOT_DIR/macos/MochiNotchMac.swift" \
   -o "$BUILD_DIR/${APP_NAME}-arm64"
 
 swiftc -O -swift-version 5 \
   -target x86_64-apple-macos12.0 \
-  -framework Cocoa -framework QuartzCore -framework IOKit \
+  -framework Cocoa -framework QuartzCore -framework IOKit -framework CoreWLAN -framework IOBluetooth \
   "$ROOT_DIR/macos/MochiNotchMac.swift" \
   -o "$BUILD_DIR/${APP_NAME}-x86_64"
 

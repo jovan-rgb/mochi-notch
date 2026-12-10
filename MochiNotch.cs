@@ -9,6 +9,7 @@ using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -21,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.8.0.0")]
+[assembly: AssemblyVersion("1.9.0.0")]
 
 namespace MochiNotch
 {
@@ -200,6 +201,9 @@ namespace MochiNotch
         public const int WM_DROPFILES = 0x0233;
         public const int WM_COPYDATA = 0x004A;
         public const int WM_COPYGLOBALDATA = 0x0049;
+        public const int WM_POWERBROADCAST = 0x0218;
+        public const int PBT_APMPOWERSTATUSCHANGE = 0x000A;
+        public const int WM_DEVICECHANGE = 0x0219;
         public const uint MSGFLT_ALLOW = 1;
 
         [DllImport("user32.dll", SetLastError = true)]
@@ -291,6 +295,111 @@ namespace MochiNotch
 
         [DllImport("nvml.dll", EntryPoint = "nvmlDeviceGetMemoryInfo", ExactSpelling = true)]
         public static extern int NvmlDeviceGetMemoryInfo(IntPtr device, out NVML_MEMORY memory);
+
+        // ---- Native Windows Wi-Fi (wlanapi.dll) & Bluetooth Classic/BLE (bthprops.cpl + setupapi.dll) ----
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct WLAN_INTERFACE_INFO
+        {
+            public Guid InterfaceGuid;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+            public string strInterfaceDescription;
+            public int isState; // 1 = wlan_interface_state_connected
+        }
+
+        [DllImport("wlanapi.dll", ExactSpelling = true)]
+        public static extern uint WlanOpenHandle(uint dwClientVersion, IntPtr pReserved, out uint pdwNegotiatedVersion, out IntPtr phClientHandle);
+
+        [DllImport("wlanapi.dll", ExactSpelling = true)]
+        public static extern uint WlanCloseHandle(IntPtr hClientHandle, IntPtr pReserved);
+
+        [DllImport("wlanapi.dll", ExactSpelling = true)]
+        public static extern uint WlanEnumInterfaces(IntPtr hClientHandle, IntPtr pReserved, out IntPtr ppInterfaceList);
+
+        [DllImport("wlanapi.dll", ExactSpelling = true)]
+        public static extern uint WlanQueryInterface(IntPtr hClientHandle, ref Guid pInterfaceGuid, int OpCode, IntPtr pReserved, out uint pdwDataSize, out IntPtr ppData, IntPtr pWlanOpcodeValueType);
+
+        [DllImport("wlanapi.dll", ExactSpelling = true)]
+        public static extern void WlanFreeMemory(IntPtr pMemory);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BLUETOOTH_FIND_RADIO_PARAMS
+        {
+            public uint dwSize;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BLUETOOTH_DEVICE_SEARCH_PARAMS
+        {
+            public uint dwSize;
+            public int fReturnAuthenticated;
+            public int fReturnRemembered;
+            public int fReturnUnknown;
+            public int fReturnConnected;
+            public int fIssueInquiry;
+            public byte cTimeoutMultiplier;
+            public IntPtr hRadio;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SYSTEMTIME_BT
+        {
+            public ushort wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct BLUETOOTH_DEVICE_INFO
+        {
+            public uint dwSize;
+            public ulong Address;
+            public uint ulClassofDevice;
+            public int fConnected;
+            public int fRemembered;
+            public int fAuthenticated;
+            public SYSTEMTIME_BT stLastSeen;
+            public SYSTEMTIME_BT stLastUsed;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 248)]
+            public string szName;
+        }
+
+        [DllImport("bthprops.cpl", ExactSpelling = true, SetLastError = true)]
+        public static extern IntPtr BluetoothFindFirstRadio(ref BLUETOOTH_FIND_RADIO_PARAMS pbtfrp, out IntPtr phRadio);
+
+        [DllImport("bthprops.cpl", ExactSpelling = true, SetLastError = true)]
+        public static extern bool BluetoothFindRadioClose(IntPtr hFind);
+
+        [DllImport("bthprops.cpl", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr BluetoothFindFirstDevice(ref BLUETOOTH_DEVICE_SEARCH_PARAMS pbtsp, ref BLUETOOTH_DEVICE_INFO pbtdi);
+
+        [DllImport("bthprops.cpl", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool BluetoothFindNextDevice(IntPtr hFind, ref BLUETOOTH_DEVICE_INFO pbtdi);
+
+        [DllImport("bthprops.cpl", ExactSpelling = true, SetLastError = true)]
+        public static extern bool BluetoothFindDeviceClose(IntPtr hFind);
+
+        public const uint DIGCF_PRESENT = 0x00000002;
+        public const uint DIGCF_DEVICEINTERFACE = 0x00000010;
+        public const uint SPDRP_FRIENDLYNAME = 0x0000000C;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SP_DEVINFO_DATA
+        {
+            public uint cbSize;
+            public Guid ClassGuid;
+            public uint DevInst;
+            public IntPtr Reserved;
+        }
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr SetupDiGetClassDevsW(ref Guid ClassGuid, string Enumerator, IntPtr hwndParent, uint Flags);
+
+        [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern bool SetupDiEnumDeviceInfo(IntPtr DeviceInfoSet, uint MemberIndex, ref SP_DEVINFO_DATA DeviceInfoData);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool SetupDiGetDeviceRegistryPropertyW(IntPtr DeviceInfoSet, ref SP_DEVINFO_DATA DeviceInfoData, uint Property, out uint PropertyRegDataType, StringBuilder PropertyBuffer, uint PropertyBufferSize, out uint RequiredSize);
+
+        [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern bool SetupDiDestroyDeviceInfoList(IntPtr DeviceInfoSet);
 
         // ---- Windows Core Audio Peak Meter (real-time system playback detection, zero external DLLs) ----
         [ComImport]
@@ -488,6 +597,23 @@ namespace MochiNotch
         }
     }
 
+    internal enum HardwareEventKind
+    {
+        None = 0,
+        ChargerPlugged = 1,
+        ChargerUnplugged = 2,
+        WifiConnected = 3,
+        WifiDisconnected = 4,
+        BluetoothConnected = 5,
+        BluetoothDisconnected = 6
+    }
+
+    internal sealed class PendingHwEvent
+    {
+        public HardwareEventKind Kind;
+        public string Detail;
+    }
+
     internal sealed class DroppedFileItem : IDisposable
     {
         public string FilePath;
@@ -637,7 +763,7 @@ namespace MochiNotch
         private const string SettingsRegKey = @"Software\MochiNotch";
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.8.0";
+        public const string AppVersionString = "1.9.0";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -746,8 +872,23 @@ namespace MochiNotch
         private int batteryPercent = 100;
         private bool batteryCharging = true;
         private bool hasBattery = false;
+        private int lastKnownAcLineStatus = -1;
         private ulong prevIdle = 0, prevKernel = 0, prevUser = 0;
         private DateTime lastStatsSample = DateTime.MinValue;
+
+        // Hardware Status Event Toast Animation (Charging Plug/Unplug, Wi-Fi Connect/Disconnect, Bluetooth Connect/Disconnect)
+        private readonly object hwEventQueueLock = new object();
+        private readonly Queue<PendingHwEvent> pendingHwEvents = new Queue<PendingHwEvent>();
+        private HardwareEventKind activeHwEventKind = HardwareEventKind.None;
+        private string activeHwEventTitle = "";
+        private string activeHwEventSub = "";
+        private string activeHwEventBadge = "";
+        private Color activeHwEventColor = Color.FromArgb(82, 238, 154);
+        private float hwEventTimer = 0f;
+        private float hwEventElapsed = 0f;
+        private const float HwEventDurationSec = 3.6f;
+        private volatile bool deviceChangeHint = false;
+        private Thread connectivityWatcherThread;
 
         // Hit testing inside expanded/compact UI
         private readonly List<HitZone> hitZones = new List<HitZone>();
@@ -941,6 +1082,7 @@ namespace MochiNotch
             StartBrowserTabScanner();
             StartMediaSessionScanner();
             StartGpuMonitorThread();
+            StartConnectivityWatcherThread();
             StartOtaBackgroundChecker();
 
             frameTimer = new System.Windows.Forms.Timer();
@@ -984,6 +1126,14 @@ namespace MochiNotch
                 HandleWmDropFiles(m.WParam);
                 m.Result = IntPtr.Zero;
                 return;
+            }
+            if (m.Msg == NativeMethods.WM_POWERBROADCAST)
+            {
+                CheckPowerPlugTransition();
+            }
+            else if (m.Msg == NativeMethods.WM_DEVICECHANGE)
+            {
+                deviceChangeHint = true;
             }
             base.WndProc(ref m);
         }
@@ -1321,6 +1471,37 @@ namespace MochiNotch
                 SaveUserSettings();
             };
             menu.Items.Add(romaLyricItem);
+
+            ToolStripMenuItem animPreviewMenu = new ToolStripMenuItem(L(
+                "✦ Tes Animasi Status (Charger / Wi-Fi / BT)",
+                "✦ Preview Status Animations (Power / Wi-Fi / BT)",
+                "✦ ステータス通知アニメをテスト",
+                "✦ 상태 알림 애니메이션 미리보기"));
+            ToolStripMenuItem prvPlug = new ToolStripMenuItem(L("⚡ Charger Dipasang (Plug In)", "⚡ Charger Plugged In", "⚡ 充電器を接続", "⚡ 충전기 연결됨"));
+            prvPlug.Click += (s, e) => TriggerHardwareEventToast(HardwareEventKind.ChargerPlugged, batteryPercent + "%");
+            animPreviewMenu.DropDownItems.Add(prvPlug);
+
+            ToolStripMenuItem prvUnplug = new ToolStripMenuItem(L("• Charger Dilepas (Unplug)", "• Charger Unplugged", "• 充電器を取り外し", "• 충전기 분리됨"));
+            prvUnplug.Click += (s, e) => TriggerHardwareEventToast(HardwareEventKind.ChargerUnplugged, batteryPercent + "%");
+            animPreviewMenu.DropDownItems.Add(prvUnplug);
+
+            ToolStripMenuItem prvWifiOn = new ToolStripMenuItem(L("• Wi-Fi Tersambung (Connect)", "• Wi-Fi Connected", "• Wi-Fi 接続", "• Wi-Fi 연결됨"));
+            prvWifiOn.Click += (s, e) => TriggerHardwareEventToast(HardwareEventKind.WifiConnected, "Wi-Fi 5G");
+            animPreviewMenu.DropDownItems.Add(prvWifiOn);
+
+            ToolStripMenuItem prvWifiOff = new ToolStripMenuItem(L("× Wi-Fi Terputus (Disconnect)", "× Wi-Fi Disconnected", "× Wi-Fi 切断", "× Wi-Fi 연결 끊김"));
+            prvWifiOff.Click += (s, e) => TriggerHardwareEventToast(HardwareEventKind.WifiDisconnected, "");
+            animPreviewMenu.DropDownItems.Add(prvWifiOff);
+
+            ToolStripMenuItem prvBtOn = new ToolStripMenuItem(L("• Bluetooth Tersambung (Connect)", "• Bluetooth Connected", "• Bluetooth 接続", "• Bluetooth 연결됨"));
+            prvBtOn.Click += (s, e) => TriggerHardwareEventToast(HardwareEventKind.BluetoothConnected, "Wireless Audio");
+            animPreviewMenu.DropDownItems.Add(prvBtOn);
+
+            ToolStripMenuItem prvBtOff = new ToolStripMenuItem(L("× Bluetooth Terputus (Disconnect)", "× Bluetooth Disconnected", "× Bluetooth 切断", "× Bluetooth 연결 해제"));
+            prvBtOff.Click += (s, e) => TriggerHardwareEventToast(HardwareEventKind.BluetoothDisconnected, "Wireless Audio");
+            animPreviewMenu.DropDownItems.Add(prvBtOff);
+
+            menu.Items.Add(animPreviewMenu);
 
             ToolStripMenuItem browserMenu = new ToolStripMenuItem(L(
                 "• Auto-Hide Saat Banyak Tab (Semua Aplikasi)",
@@ -2722,6 +2903,25 @@ namespace MochiNotch
             if (externalDragWakeHoldTimer > 0f)
                 externalDragWakeHoldTimer = Math.Max(0f, externalDragWakeHoldTimer - dt);
 
+            // Dequeue cross-thread Hardware Status Events (Charger Plug/Unplug, Wi-Fi Connect/Disconnect, Bluetooth Connect/Disconnect)
+            PendingHwEvent nextHwEv = null;
+            lock (hwEventQueueLock)
+            {
+                if (pendingHwEvents.Count > 0 && hwEventTimer <= HwEventDurationSec - 0.65f)
+                {
+                    nextHwEv = pendingHwEvents.Dequeue();
+                }
+            }
+            if (nextHwEv != null)
+            {
+                TriggerHardwareEventToast(nextHwEv.Kind, nextHwEv.Detail);
+            }
+            if (hwEventTimer > 0f)
+            {
+                hwEventTimer = Math.Max(0f, hwEventTimer - dt);
+                hwEventElapsed += dt;
+            }
+
             // Announce newly detected playing song/video title ONLY when audio is actually playing!
             string curTrackTitle = nowPlayingTitle;
             bool audioPlayingNow = IsAudioCurrentlyPlaying();
@@ -2738,7 +2938,7 @@ namespace MochiNotch
                 lastAnnouncedTrack = "";
             }
 
-            bool browserWantsMiniPeek = (browserHideMode >= 0) && detectedBrowserAutoHide && !isExpanded && !isPinned && (externalDragWakeHoldTimer <= 0f);
+            bool browserWantsMiniPeek = (browserHideMode >= 0) && detectedBrowserAutoHide && !isExpanded && !isPinned && (externalDragWakeHoldTimer <= 0f) && (hwEventTimer <= 0f);
 
             if (browserWantsMiniPeek)
             {
@@ -2842,6 +3042,12 @@ namespace MochiNotch
                 targetW = Px(456);
                 targetH = Px(232);
             }
+            else if (hwEventTimer > 0f)
+            {
+                // Dynamic Island Hardware Event HUD Banner (Charging, Wi-Fi, Bluetooth)
+                targetW = Px(382);
+                targetH = Px(55);
+            }
             else if (isHovering)
             {
                 targetW = Px(316);
@@ -2857,9 +3063,9 @@ namespace MochiNotch
                 targetH = Px(38);
             }
 
-            // Smooth critically-damped bouncy spring physics (snappier when auto-opening to catch an incoming dragged file!)
-            float stiffness = autoExpandedByDragApproach ? 0.34f : (isExpanded ? 0.20f : 0.22f);
-            float damping = autoExpandedByDragApproach ? 0.70f : (isExpanded ? 0.72f : 0.74f);
+            // Smooth critically-damped bouncy spring physics (snappier when auto-opening or popping a hardware event toast!)
+            float stiffness = autoExpandedByDragApproach ? 0.34f : ((hwEventTimer > 0f && !isExpanded) ? 0.27f : (isExpanded ? 0.20f : 0.22f));
+            float damping = autoExpandedByDragApproach ? 0.70f : ((hwEventTimer > 0f && !isExpanded) ? 0.72f : (isExpanded ? 0.72f : 0.74f));
             velW = (velW + (targetW - curW) * stiffness) * damping;
             velH = (velH + (targetH - curH) * stiffness) * damping;
             curW += velW;
@@ -3245,6 +3451,39 @@ namespace MochiNotch
                 hasBattery = (sps.BatteryFlag != 128 && sps.BatteryLifePercent <= 100);
                 batteryPercent = hasBattery ? sps.BatteryLifePercent : 100;
                 batteryCharging = (sps.ACLineStatus == 1);
+                if (hasBattery && (sps.ACLineStatus == 0 || sps.ACLineStatus == 1))
+                {
+                    int curAc = sps.ACLineStatus;
+                    if (lastKnownAcLineStatus != -1 && lastKnownAcLineStatus != curAc)
+                    {
+                        EnqueueHardwareEvent(
+                            curAc == 1 ? HardwareEventKind.ChargerPlugged : HardwareEventKind.ChargerUnplugged,
+                            batteryPercent + "%");
+                    }
+                    lastKnownAcLineStatus = curAc;
+                }
+            }
+        }
+
+        private void CheckPowerPlugTransition()
+        {
+            NativeMethods.SYSTEM_POWER_STATUS sps;
+            if (NativeMethods.GetSystemPowerStatus(out sps))
+            {
+                hasBattery = (sps.BatteryFlag != 128 && sps.BatteryLifePercent <= 100);
+                batteryPercent = hasBattery ? sps.BatteryLifePercent : 100;
+                batteryCharging = (sps.ACLineStatus == 1);
+                if (hasBattery && (sps.ACLineStatus == 0 || sps.ACLineStatus == 1))
+                {
+                    int curAc = sps.ACLineStatus;
+                    if (lastKnownAcLineStatus != -1 && lastKnownAcLineStatus != curAc)
+                    {
+                        EnqueueHardwareEvent(
+                            curAc == 1 ? HardwareEventKind.ChargerPlugged : HardwareEventKind.ChargerUnplugged,
+                            batteryPercent + "%");
+                    }
+                    lastKnownAcLineStatus = curAc;
+                }
             }
         }
 
@@ -3360,8 +3599,11 @@ namespace MochiNotch
 
                     g.Clip = oldClip;
 
-                    // Cute pastel inner/rim glow border along curved sides & bottom
-                    using (Pen rimPen = new Pen(th.BorderGlow, Px(1.4f)))
+                    // Cute pastel inner/rim glow border along curved sides & bottom (tints dynamically on Hardware Status Events!)
+                    Color rimCol = (hwEventTimer > 0f)
+                        ? Color.FromArgb(220, activeHwEventColor.R, activeHwEventColor.G, activeHwEventColor.B)
+                        : th.BorderGlow;
+                    using (Pen rimPen = new Pen(rimCol, Px(hwEventTimer > 0f ? 1.7f : 1.4f)))
                     {
                         g.DrawPath(rimPen, mainPath);
                     }
@@ -3387,6 +3629,13 @@ namespace MochiNotch
             float left = cx - w * 0.5f;
             float right = cx + w * 0.5f;
             float midY = h * 0.52f;
+
+            // Dynamic Island Hardware Event HUD Toast (Charging Plug/Unplug, Wi-Fi Connect/Disconnect, Bluetooth Connect/Disconnect)
+            if (hwEventTimer > 0f && !isExpanded && w > Px(270))
+            {
+                DrawHardwareEventToastCompact(g, th, left, right, w, h, clientMouse, alphaFactor);
+                return;
+            }
 
             // Left: Cute peeking mascot face!
             float petX = left + Px(28);
@@ -3591,26 +3840,51 @@ namespace MochiNotch
                 g.DrawString(lvlStr, lvlF, ab, infoLeft + ns.Width + Px(4), Px(14));
             }
 
-            // Cute Speech Bubble (clickable for random cute quotes!)
+            // Cute Speech Bubble (or Live Hardware Event Banner when a Charging / Wi-Fi / Bluetooth event fires while expanded!)
             float bubbleW = Math.Max(Px(100), right - infoLeft);
             RectangleF bubbleRect = new RectangleF(infoLeft, Px(39), bubbleW, Px(37));
             hitZones.Add(new HitZone("speech", bubbleRect));
-            using (GraphicsPath bp = BuildRoundRect(bubbleRect, Px(11)))
-            using (SolidBrush bb = new SolidBrush(WithAlpha(hoveredZoneId == "speech" ? th.CardHover : th.CardBg, alpha)))
-            using (Pen bpen = new Pen(WithAlpha(th.Accent, alpha * 0.30f), Px(1f)))
-            using (Font sf = new Font("Segoe UI", 8.3f, FontStyle.Regular, GraphicsUnit.Point))
-            using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+            if (hwEventTimer > 0f && activeHwEventKind != HardwareEventKind.None)
             {
-                g.FillPath(bb, bp);
-                g.DrawPath(bpen, bp);
-                StringFormat fmt = new StringFormat
+                using (GraphicsPath bp = BuildRoundRect(bubbleRect, Px(11)))
+                using (SolidBrush bb = new SolidBrush(WithAlpha(Color.FromArgb(44, activeHwEventColor.R, activeHwEventColor.G, activeHwEventColor.B), alpha)))
+                using (Pen bpen = new Pen(WithAlpha(activeHwEventColor, alpha * 0.78f), Px(1.3f)))
                 {
-                    Alignment = StringAlignment.Near,
-                    LineAlignment = StringAlignment.Center,
-                    Trimming = StringTrimming.EllipsisCharacter
-                };
-                RectangleF textPad = new RectangleF(bubbleRect.X + Px(9), bubbleRect.Y + Px(2), bubbleRect.Width - Px(16), bubbleRect.Height - Px(4));
-                g.DrawString(speechText, sf, sb, textPad, fmt);
+                    g.FillPath(bb, bp);
+                    g.DrawPath(bpen, bp);
+                }
+                DrawHardwareEventVectorIcon(g, activeHwEventKind, bubbleRect.X + Px(20), bubbleRect.Y + bubbleRect.Height * 0.5f, Px(12.5f), activeHwEventColor, hwEventElapsed, alpha);
+                using (Font tf = new Font("Segoe UI", 8.1f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font sf = new Font("Segoe UI", 7.1f, FontStyle.Regular, GraphicsUnit.Point))
+                using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+                using (SolidBrush sb = new SolidBrush(WithAlpha(activeHwEventColor, alpha)))
+                {
+                    StringFormat el = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+                    float tx = bubbleRect.X + Px(38);
+                    float tw = Math.Max(Px(40), bubbleRect.Right - tx - Px(8));
+                    g.DrawString(activeHwEventTitle, tf, tb, new RectangleF(tx, bubbleRect.Y + Px(4), tw, Px(15)), el);
+                    g.DrawString(activeHwEventSub, sf, sb, new RectangleF(tx, bubbleRect.Y + Px(19), tw, Px(14)), el);
+                }
+            }
+            else
+            {
+                using (GraphicsPath bp = BuildRoundRect(bubbleRect, Px(11)))
+                using (SolidBrush bb = new SolidBrush(WithAlpha(hoveredZoneId == "speech" ? th.CardHover : th.CardBg, alpha)))
+                using (Pen bpen = new Pen(WithAlpha(th.Accent, alpha * 0.30f), Px(1f)))
+                using (Font sf = new Font("Segoe UI", 8.3f, FontStyle.Regular, GraphicsUnit.Point))
+                using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+                {
+                    g.FillPath(bb, bp);
+                    g.DrawPath(bpen, bp);
+                    StringFormat fmt = new StringFormat
+                    {
+                        Alignment = StringAlignment.Near,
+                        LineAlignment = StringAlignment.Center,
+                        Trimming = StringTrimming.EllipsisCharacter
+                    };
+                    RectangleF textPad = new RectangleF(bubbleRect.X + Px(9), bubbleRect.Y + Px(2), bubbleRect.Width - Px(16), bubbleRect.Height - Px(4));
+                    g.DrawString(speechText, sf, sb, textPad, fmt);
+                }
             }
 
             // Snack flying animation when feeding! (colorful vector strawberry or dango!)
@@ -7717,6 +7991,683 @@ namespace MochiNotch
             catch
             {
             }
+        }
+
+        // =========================================================================
+        // 60 FPS HARDWARE STATUS EVENT ANIMATIONS & CONNECTIVITY WATCHER
+        // (Charger Plug/Unplug, Wi-Fi Connect/Disconnect, Bluetooth Connect/Disconnect)
+        // =========================================================================
+
+        private void EnqueueHardwareEvent(HardwareEventKind kind, string detail)
+        {
+            lock (hwEventQueueLock)
+            {
+                if (pendingHwEvents.Count < 6)
+                {
+                    pendingHwEvents.Enqueue(new PendingHwEvent { Kind = kind, Detail = detail ?? "" });
+                }
+            }
+        }
+
+        private void TriggerHardwareEventToast(HardwareEventKind kind, string detail)
+        {
+            activeHwEventKind = kind;
+            hwEventTimer = HwEventDurationSec;
+            hwEventElapsed = 0f;
+            isBrowserPeekAwake = true;
+
+            bool isPositive = (kind == HardwareEventKind.ChargerPlugged ||
+                               kind == HardwareEventKind.WifiConnected ||
+                               kind == HardwareEventKind.BluetoothConnected);
+
+            if (isPositive)
+            {
+                happyTimer = 2.0f;
+                TriggerPetBounce(0.36f);
+            }
+            else
+            {
+                TriggerPetBounce(0.24f);
+            }
+
+            switch (kind)
+            {
+                case HardwareEventKind.ChargerPlugged:
+                    activeHwEventColor = Color.FromArgb(78, 236, 152);
+                    activeHwEventBadge = batteryPercent + "%";
+                    activeHwEventTitle = L("Mengisi Daya • " + batteryPercent + "% ⚡", "Charging • " + batteryPercent + "% ⚡", "充電中 • " + batteryPercent + "% ⚡", "충전 중 • " + batteryPercent + "% ⚡");
+                    activeHwEventSub = L("Adaptor Daya Tersambung ♥", "Power Adapter Connected ♥", "電源アダプタ接続完了 ♥", "전원 어댑터 연결됨 ♥");
+                    SpawnColoredBurst(activeHwEventColor, "✦", 8);
+                    break;
+
+                case HardwareEventKind.ChargerUnplugged:
+                    activeHwEventColor = Color.FromArgb(255, 184, 88);
+                    activeHwEventBadge = batteryPercent + "%";
+                    activeHwEventTitle = L("Charger Dilepas • " + batteryPercent + "%", "Unplugged • " + batteryPercent + "%", "電源オフ • " + batteryPercent + "%", "충전기 분리됨 • " + batteryPercent + "%");
+                    activeHwEventSub = L("Beralih ke Mode Baterai", "Running on Battery Power", "バッテリー駆動に切替", "배터리 모드로 전환");
+                    SpawnColoredBurst(activeHwEventColor, "•", 5);
+                    break;
+
+                case HardwareEventKind.WifiConnected:
+                    activeHwEventColor = Color.FromArgb(88, 206, 255);
+                    activeHwEventBadge = "ON";
+                    activeHwEventTitle = L("Wi-Fi Tersambung", "Wi-Fi Connected", "Wi-Fi 接続完了", "Wi-Fi 연결됨");
+                    activeHwEventSub = (!string.IsNullOrEmpty(detail) ? detail : "Wi-Fi") + L(" • Online ♥", " • Online ♥", " • オンライン ♥", " • 온라인 ♥");
+                    SpawnColoredBurst(activeHwEventColor, "✦", 7);
+                    break;
+
+                case HardwareEventKind.WifiDisconnected:
+                    activeHwEventColor = Color.FromArgb(255, 118, 144);
+                    activeHwEventBadge = "OFF";
+                    activeHwEventTitle = L("Wi-Fi Terputus", "Wi-Fi Disconnected", "Wi-Fi 切断", "Wi-Fi 연결 끊김");
+                    activeHwEventSub = L("Koneksi Nirkabel Terputus", "Wireless Network Offline", "ワイヤレス接続オフ", "무선 네트워크 오프라인");
+                    SpawnColoredBurst(activeHwEventColor, "•", 5);
+                    break;
+
+                case HardwareEventKind.BluetoothConnected:
+                    activeHwEventColor = Color.FromArgb(124, 166, 255);
+                    activeHwEventBadge = "BT";
+                    activeHwEventTitle = L("Bluetooth Tersambung", "Bluetooth Connected", "Bluetooth 接続完了", "Bluetooth 연결됨");
+                    activeHwEventSub = (!string.IsNullOrEmpty(detail) ? detail : "Bluetooth") + " ♥";
+                    SpawnColoredBurst(activeHwEventColor, "✦", 7);
+                    break;
+
+                case HardwareEventKind.BluetoothDisconnected:
+                    activeHwEventColor = Color.FromArgb(255, 130, 164);
+                    activeHwEventBadge = "OFF";
+                    activeHwEventTitle = L("Bluetooth Terputus", "Bluetooth Disconnected", "Bluetooth 切断", "Bluetooth 연결 해제");
+                    activeHwEventSub = !string.IsNullOrEmpty(detail)
+                        ? detail
+                        : L("Perangkat Bluetooth Lepas", "Bluetooth Device Disconnected", "デバイス切断", "기기 연결 해제됨");
+                    SpawnColoredBurst(activeHwEventColor, "•", 5);
+                    break;
+            }
+
+            SetSpeech(activeHwEventTitle + " — " + activeHwEventSub);
+        }
+
+        private void SpawnColoredBurst(Color col, string sym, int count)
+        {
+            float cx = canvasW * 0.5f;
+            float baseY = isExpanded ? Px(54) : Px(26);
+            for (int i = 0; i < count; i++)
+            {
+                particles.Add(new FloatingParticle
+                {
+                    X = cx + (float)(rng.NextDouble() - 0.5) * Px(150),
+                    Y = baseY + (float)(rng.NextDouble() - 0.5) * Px(14),
+                    VX = (float)(rng.NextDouble() - 0.5) * Px(56),
+                    VY = -Px(20 + (float)rng.NextDouble() * 34),
+                    Life = 0f,
+                    MaxLife = 0.9f + (float)rng.NextDouble() * 0.7f,
+                    Symbol = sym,
+                    Color = col,
+                    Size = 8.5f + (float)rng.NextDouble() * 3.5f
+                });
+            }
+        }
+
+        private void DrawHardwareEventToastCompact(Graphics g, NotchTheme th, float left, float right, float w, float h, Point clientMouse, float alpha)
+        {
+            float midY = h * 0.50f;
+            float popIn = Math.Min(1f, hwEventElapsed / 0.24f);
+            float fadeOut = Math.Min(1f, hwEventTimer / 0.25f);
+            float effAlpha = alpha * Math.Min(popIn, fadeOut);
+            if (effAlpha <= 0.02f) return;
+
+            // Left: Cute Mascot reacting
+            DrawKawaiiMascot(g, left + Px(28), midY + Px(1), Px(14.5f), clientMouse, effAlpha);
+
+            // Animated 60 FPS Hardware Vector Icon Badge
+            float iconCX = left + Px(68);
+            DrawHardwareEventVectorIcon(g, activeHwEventKind, iconCX, midY, Px(15.5f), activeHwEventColor, hwEventElapsed, effAlpha);
+
+            // Right status pill badge
+            float badgeW = Px(44);
+            RectangleF pillR = new RectangleF(right - badgeW - Px(14), midY - Px(10.5f), badgeW, Px(21));
+            using (GraphicsPath pp = BuildRoundRect(pillR, Px(10)))
+            using (SolidBrush pb = new SolidBrush(WithAlpha(Color.FromArgb(52, activeHwEventColor.R, activeHwEventColor.G, activeHwEventColor.B), effAlpha)))
+            using (Pen ppen = new Pen(WithAlpha(activeHwEventColor, effAlpha * 0.65f), Px(1f)))
+            using (Font bf = new Font("Segoe UI", 7.8f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush bb = new SolidBrush(WithAlpha(activeHwEventColor, effAlpha)))
+            {
+                g.FillPath(pb, pp);
+                g.DrawPath(ppen, pp);
+                StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                g.DrawString(activeHwEventBadge, bf, bb, pillR, cfmt);
+            }
+
+            // Center Title & Subtitle
+            float txtX = iconCX + Px(22);
+            float txtW = Math.Max(Px(60), pillR.X - txtX - Px(8));
+            float slideY = (1f - (1f - (float)Math.Pow(1f - popIn, 3.0))) * Px(5f);
+            using (Font tf = new Font("Segoe UI", 8.8f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font sf = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, effAlpha)))
+            using (SolidBrush sb = new SolidBrush(WithAlpha(activeHwEventColor, effAlpha * 0.92f)))
+            {
+                StringFormat el = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+                g.DrawString(activeHwEventTitle, tf, tb, new RectangleF(txtX, midY - Px(15) + slideY, txtW, Px(16)), el);
+                g.DrawString(activeHwEventSub, sf, sb, new RectangleF(txtX, midY + Px(1) + slideY, txtW, Px(15)), el);
+            }
+
+            // Sleek shrinking bottom time-progress glow bar
+            float remainFrac = Math.Max(0f, Math.Min(1f, hwEventTimer / HwEventDurationSec));
+            float barFullW = Math.Max(Px(40), w - Px(46));
+            RectangleF barR = new RectangleF(left + Px(23), h - Px(3.8f), barFullW * remainFrac, Px(2.2f));
+            if (barR.Width > 2f)
+            {
+                using (SolidBrush gb = new SolidBrush(WithAlpha(activeHwEventColor, effAlpha * 0.85f)))
+                {
+                    g.FillRectangle(gb, barR);
+                }
+            }
+        }
+
+        private void DrawHardwareEventVectorIcon(Graphics g, HardwareEventKind kind, float cx, float cy, float r, Color col, float elapsed, float alpha)
+        {
+            bool isDisconnect = (kind == HardwareEventKind.ChargerUnplugged ||
+                                 kind == HardwareEventKind.WifiDisconnected ||
+                                 kind == HardwareEventKind.BluetoothDisconnected);
+
+            // Gentle damped horizontal shake on unplug/disconnect; soft pulse on connect/plug!
+            float shakeX = isDisconnect
+                ? (float)(Math.Exp(-elapsed * 4.5) * Math.Sin(elapsed * 30.0)) * Px(3.2f)
+                : 0f;
+            float pulse = isDisconnect
+                ? 1.0f
+                : (1.0f + 0.08f * (float)Math.Sin(elapsed * 7.5));
+
+            cx += shakeX;
+
+            // Outer pulsing aura ring
+            float haloExpand = (elapsed * 1.4f) % 1.0f;
+            if (!isDisconnect)
+            {
+                float hr = r * (0.95f + 0.42f * haloExpand);
+                using (Pen haloPen = new Pen(WithAlpha(col, alpha * (1f - haloExpand) * 0.55f), Px(1.4f)))
+                {
+                    g.DrawEllipse(haloPen, cx - hr, cy - hr, hr * 2f, hr * 2f);
+                }
+            }
+
+            float cr = r * pulse;
+            using (SolidBrush bg = new SolidBrush(WithAlpha(Color.FromArgb(56, col.R, col.G, col.B), alpha)))
+            using (Pen ring = new Pen(WithAlpha(col, alpha * 0.82f), Px(1.3f)))
+            {
+                g.FillEllipse(bg, cx - cr, cy - cr, cr * 2f, cr * 2f);
+                g.DrawEllipse(ring, cx - cr, cy - cr, cr * 2f, cr * 2f);
+            }
+
+            if (kind == HardwareEventKind.ChargerPlugged || kind == HardwareEventKind.ChargerUnplugged)
+            {
+                // Crisp Vector Battery + Animated Liquid Charge Fill + Lightning Bolt (or Unplug motion)
+                float bw = r * 1.02f;
+                float bh = r * 0.58f;
+                RectangleF batBody = new RectangleF(cx - bw * 0.54f, cy - bh * 0.5f, bw, bh);
+                using (Pen bp = new Pen(WithAlpha(Color.White, alpha * 0.92f), Px(1.35f)))
+                using (SolidBrush capB = new SolidBrush(WithAlpha(Color.White, alpha * 0.88f)))
+                {
+                    g.DrawRectangle(bp, batBody.X, batBody.Y, batBody.Width, batBody.Height);
+                    g.FillRectangle(capB, batBody.Right + Px(1.0f), cy - bh * 0.24f, Px(2.0f), bh * 0.48f);
+                }
+
+                float targetFill = Math.Max(0.15f, Math.Min(1f, batteryPercent / 100f));
+                float animFill = (kind == HardwareEventKind.ChargerPlugged)
+                    ? targetFill * Math.Min(1f, 0.25f + (elapsed * 1.15f) % 0.95f)
+                    : targetFill;
+                float innerMaxW = Math.Max(2f, batBody.Width - Px(3.2f));
+                using (SolidBrush fillB = new SolidBrush(WithAlpha(col, alpha * 0.95f)))
+                {
+                    g.FillRectangle(fillB, batBody.X + Px(1.6f), batBody.Y + Px(1.6f), innerMaxW * Math.Min(1f, animFill), Math.Max(1f, batBody.Height - Px(3.2f)));
+                }
+
+                if (kind == HardwareEventKind.ChargerPlugged)
+                {
+                    // Glowing Golden-White Lightning Bolt over center of battery!
+                    PointF[] bolt =
+                    {
+                        new PointF(cx + r * 0.08f, cy - r * 0.48f),
+                        new PointF(cx - r * 0.24f, cy + r * 0.04f),
+                        new PointF(cx - r * 0.01f, cy + r * 0.04f),
+                        new PointF(cx - r * 0.12f, cy + r * 0.50f),
+                        new PointF(cx + r * 0.24f, cy - r * 0.04f),
+                        new PointF(cx + r * 0.01f, cy - r * 0.04f)
+                    };
+                    using (SolidBrush boltB = new SolidBrush(WithAlpha(Color.FromArgb(255, 255, 236, 150), alpha)))
+                    {
+                        g.FillPolygon(boltB, bolt);
+                    }
+                }
+            }
+            else if (kind == HardwareEventKind.WifiConnected || kind == HardwareEventKind.WifiDisconnected)
+            {
+                // Crisp Vector Wi-Fi Dot + 3 Concentric Signal Arcs (Rippling upward on Connect, Slashed on Disconnect!)
+                float baseY = cy + r * 0.36f;
+                float dotR = Px(1.9f);
+                using (SolidBrush dotB = new SolidBrush(WithAlpha(Color.White, alpha * 0.95f)))
+                {
+                    g.FillEllipse(dotB, cx - dotR, baseY - dotR, dotR * 2f, dotR * 2f);
+                }
+
+                float ripple = (elapsed * 2.8f) % 3.4f;
+                for (int arc = 1; arc <= 3; arc++)
+                {
+                    float ar = r * (0.26f * arc);
+                    float waveGlow = (kind == HardwareEventKind.WifiConnected)
+                        ? Math.Max(0.28f, Math.Min(1.0f, 1.15f - Math.Abs(ripple - arc) * 0.65f))
+                        : 0.36f;
+                    using (Pen ap = new Pen(WithAlpha(Color.White, alpha * waveGlow), Px(1.55f)))
+                    {
+                        ap.StartCap = LineCap.Round;
+                        ap.EndCap = LineCap.Round;
+                        g.DrawArc(ap, cx - ar, baseY - ar, ar * 2f, ar * 2f, 222f, 96f);
+                    }
+                }
+
+                if (kind == HardwareEventKind.WifiDisconnected)
+                {
+                    float slashProg = Math.Min(1f, elapsed / 0.25f);
+                    using (Pen sp = new Pen(WithAlpha(col, alpha), Px(1.9f)))
+                    {
+                        sp.StartCap = LineCap.Round;
+                        sp.EndCap = LineCap.Round;
+                        g.DrawLine(sp,
+                            cx - r * 0.45f, cy - r * 0.42f,
+                            cx - r * 0.45f + (r * 0.90f) * slashProg, cy - r * 0.42f + (r * 0.84f) * slashProg);
+                    }
+                }
+            }
+            else if (kind == HardwareEventKind.BluetoothConnected || kind == HardwareEventKind.BluetoothDisconnected)
+            {
+                // Crisp Geometric Bluetooth Rune ('B' Nordic rune) + Animated Wireless Signal Waves!
+                float rh = r * 0.56f;
+                float rw = r * 0.34f;
+                PointF[] rune =
+                {
+                    new PointF(cx - rw * 0.85f, cy - rh * 0.52f),
+                    new PointF(cx + rw, cy + rh * 0.50f),
+                    new PointF(cx, cy + rh),
+                    new PointF(cx, cy - rh),
+                    new PointF(cx + rw, cy - rh * 0.50f),
+                    new PointF(cx - rw * 0.85f, cy + rh * 0.52f)
+                };
+                using (Pen rp = new Pen(WithAlpha(Color.White, alpha * (isDisconnect ? 0.52f : 0.96f)), Px(1.5f)))
+                {
+                    rp.StartCap = LineCap.Round;
+                    rp.EndCap = LineCap.Round;
+                    rp.LineJoin = LineJoin.Round;
+                    g.DrawLines(rp, rune);
+                }
+
+                if (kind == HardwareEventKind.BluetoothConnected)
+                {
+                    float wavePulse = 0.45f + 0.55f * Math.Abs((float)Math.Sin(elapsed * 6.5));
+                    float wr = r * 0.62f;
+                    using (Pen wp = new Pen(WithAlpha(col, alpha * wavePulse), Px(1.35f)))
+                    {
+                        wp.StartCap = LineCap.Round;
+                        wp.EndCap = LineCap.Round;
+                        g.DrawArc(wp, cx - wr, cy - wr, wr * 2f, wr * 2f, -38f, 76f);
+                        g.DrawArc(wp, cx - wr, cy - wr, wr * 2f, wr * 2f, 142f, 76f);
+                    }
+                }
+                else
+                {
+                    using (Pen xp = new Pen(WithAlpha(col, alpha), Px(1.8f)))
+                    {
+                        xp.StartCap = LineCap.Round;
+                        xp.EndCap = LineCap.Round;
+                        float bx = cx + r * 0.42f;
+                        float by = cy + r * 0.36f;
+                        float d = Px(2.5f);
+                        g.DrawLine(xp, bx - d, by - d, bx + d, by + d);
+                        g.DrawLine(xp, bx + d, by - d, bx - d, by + d);
+                    }
+                }
+            }
+        }
+
+        private void StartConnectivityWatcherThread()
+        {
+            connectivityWatcherThread = new Thread(ConnectivityWatcherLoop);
+            connectivityWatcherThread.IsBackground = true;
+            connectivityWatcherThread.Start();
+        }
+
+        private void ConnectivityWatcherLoop()
+        {
+            bool baselineReady = false;
+            bool prevWifiConnected = false;
+            string prevWifiSsid = "";
+            int wifiDownConfirmTicks = 0;
+
+            bool prevBtRadioPresent = false;
+            Dictionary<string, string> prevBtDevices = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            // Initial settle so startup baseline captures current power, Wi-Fi, and Bluetooth state cleanly
+            CheckPowerPlugTransition();
+            for (int i = 0; i < 8 && !scannerStopping; i++)
+                Thread.Sleep(150);
+
+            while (!scannerStopping)
+            {
+                try
+                {
+                    // 1. Check Wi-Fi connection state & SSID / Profile Name
+                    string curSsid;
+                    bool curWifi = QueryWindowsWifiState(out curSsid);
+
+                    if (!baselineReady)
+                    {
+                        prevWifiConnected = curWifi;
+                        prevWifiSsid = curSsid;
+                    }
+                    else
+                    {
+                        if (curWifi && !prevWifiConnected)
+                        {
+                            wifiDownConfirmTicks = 0;
+                            prevWifiConnected = true;
+                            prevWifiSsid = curSsid;
+                            EnqueueHardwareEvent(HardwareEventKind.WifiConnected, curSsid);
+                        }
+                        else if (!curWifi && prevWifiConnected)
+                        {
+                            wifiDownConfirmTicks++;
+                            if (wifiDownConfirmTicks >= 2) // ~2.4s confirm avoids false alarm during mesh roaming
+                            {
+                                wifiDownConfirmTicks = 0;
+                                prevWifiConnected = false;
+                                prevWifiSsid = "";
+                                EnqueueHardwareEvent(HardwareEventKind.WifiDisconnected, "");
+                            }
+                        }
+                        else
+                        {
+                            wifiDownConfirmTicks = 0;
+                            if (curWifi && !string.IsNullOrEmpty(curSsid))
+                                prevWifiSsid = curSsid;
+                        }
+                    }
+
+                    // 2. Check Bluetooth Radio & Connected Classic + BLE Devices
+                    bool curBtRadio;
+                    Dictionary<string, string> curBtDevices = QueryWindowsBluetoothConnectedDevices(out curBtRadio);
+
+                    if (!baselineReady)
+                    {
+                        prevBtRadioPresent = curBtRadio;
+                        prevBtDevices = curBtDevices;
+                        baselineReady = true;
+                    }
+                    else
+                    {
+                        // Check newly connected Bluetooth devices
+                        string newlyConnectedName = null;
+                        foreach (KeyValuePair<string, string> kv in curBtDevices)
+                        {
+                            if (!prevBtDevices.ContainsKey(kv.Key))
+                            {
+                                newlyConnectedName = kv.Value;
+                                break;
+                            }
+                        }
+
+                        // Check newly disconnected Bluetooth devices
+                        string newlyDisconnectedName = null;
+                        foreach (KeyValuePair<string, string> kv in prevBtDevices)
+                        {
+                            if (!curBtDevices.ContainsKey(kv.Key))
+                            {
+                                newlyDisconnectedName = kv.Value;
+                                break;
+                            }
+                        }
+
+                        if (!string.IsNullOrEmpty(newlyConnectedName))
+                        {
+                            EnqueueHardwareEvent(HardwareEventKind.BluetoothConnected, newlyConnectedName);
+                        }
+                        else if (!string.IsNullOrEmpty(newlyDisconnectedName))
+                        {
+                            EnqueueHardwareEvent(HardwareEventKind.BluetoothDisconnected, newlyDisconnectedName);
+                        }
+                        else if (curBtRadio != prevBtRadioPresent)
+                        {
+                            EnqueueHardwareEvent(
+                                curBtRadio ? HardwareEventKind.BluetoothConnected : HardwareEventKind.BluetoothDisconnected,
+                                curBtRadio ? L("Bluetooth Aktif", "Bluetooth Enabled", "Bluetooth オン", "Bluetooth 켜짐")
+                                           : L("Bluetooth Dimatikan", "Bluetooth Turned Off", "Bluetooth オフ", "Bluetooth 꺼짐"));
+                        }
+
+                        prevBtRadioPresent = curBtRadio;
+                        prevBtDevices = curBtDevices;
+                    }
+                }
+                catch
+                {
+                }
+
+                deviceChangeHint = false;
+                for (int s = 0; s < 13 && !scannerStopping; s++)
+                {
+                    if (deviceChangeHint) break;
+                    Thread.Sleep(100);
+                }
+            }
+        }
+
+        private static bool QueryWindowsWifiState(out string ssidOrName)
+        {
+            ssidOrName = "";
+
+            // Layer 1: Native wlanapi.dll (detects exact connected state + Wi-Fi Profile / SSID name!)
+            try
+            {
+                uint negVer;
+                IntPtr hClient;
+                if (NativeMethods.WlanOpenHandle(2, IntPtr.Zero, out negVer, out hClient) == 0 && hClient != IntPtr.Zero)
+                {
+                    try
+                    {
+                        IntPtr pList;
+                        if (NativeMethods.WlanEnumInterfaces(hClient, IntPtr.Zero, out pList) == 0 && pList != IntPtr.Zero)
+                        {
+                            try
+                            {
+                                int count = Marshal.ReadInt32(pList, 0);
+                                int infoSize = Marshal.SizeOf(typeof(NativeMethods.WLAN_INTERFACE_INFO));
+                                long basePtr = pList.ToInt64() + 8;
+
+                                for (int i = 0; i < count && i < 8; i++)
+                                {
+                                    IntPtr itemPtr = new IntPtr(basePtr + (long)i * infoSize);
+                                    NativeMethods.WLAN_INTERFACE_INFO info =
+                                        (NativeMethods.WLAN_INTERFACE_INFO)Marshal.PtrToStructure(itemPtr, typeof(NativeMethods.WLAN_INTERFACE_INFO));
+                                    if (info.isState == 1) // wlan_interface_state_connected = 1
+                                    {
+                                        Guid guid = info.InterfaceGuid;
+                                        uint dataSize;
+                                        IntPtr pConn;
+                                        // 7 = wlan_intf_opcode_current_connection; strProfileName is WCHAR[256] at offset +8
+                                        if (NativeMethods.WlanQueryInterface(hClient, ref guid, 7, IntPtr.Zero, out dataSize, out pConn, IntPtr.Zero) == 0 &&
+                                            pConn != IntPtr.Zero)
+                                        {
+                                            try
+                                            {
+                                                if (dataSize >= 520)
+                                                {
+                                                    string prof = Marshal.PtrToStringUni(new IntPtr(pConn.ToInt64() + 8));
+                                                    if (!string.IsNullOrEmpty(prof))
+                                                        ssidOrName = prof.Trim();
+                                                }
+                                            }
+                                            finally
+                                            {
+                                                NativeMethods.WlanFreeMemory(pConn);
+                                            }
+                                        }
+                                        if (string.IsNullOrEmpty(ssidOrName))
+                                            ssidOrName = "Wi-Fi";
+                                        return true;
+                                    }
+                                }
+                                if (count > 0)
+                                    return false;
+                            }
+                            finally
+                            {
+                                NativeMethods.WlanFreeMemory(pList);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        NativeMethods.WlanCloseHandle(hClient, IntPtr.Zero);
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            // Layer 2: Managed NetworkInterface fallback
+            try
+            {
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length; i++)
+                {
+                    NetworkInterface ni = nics[i];
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 &&
+                        ni.OperationalStatus == OperationalStatus.Up)
+                    {
+                        ssidOrName = string.IsNullOrEmpty(ni.Name) ? "Wi-Fi" : ni.Name;
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        private static Dictionary<string, string> QueryWindowsBluetoothConnectedDevices(out bool radioPresent)
+        {
+            radioPresent = false;
+            Dictionary<string, string> connected = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            // 1. Check Bluetooth Radio + Paired Classic Bluetooth devices (Headphones, TWS, Speakers, Controllers) via bthprops.cpl
+            try
+            {
+                NativeMethods.BLUETOOTH_FIND_RADIO_PARAMS rp = new NativeMethods.BLUETOOTH_FIND_RADIO_PARAMS
+                {
+                    dwSize = (uint)Marshal.SizeOf(typeof(NativeMethods.BLUETOOTH_FIND_RADIO_PARAMS))
+                };
+                IntPtr hRadio;
+                IntPtr hRadioFind = NativeMethods.BluetoothFindFirstRadio(ref rp, out hRadio);
+                if (hRadioFind != IntPtr.Zero)
+                {
+                    radioPresent = true;
+                    try { if (hRadio != IntPtr.Zero) NativeMethods.CloseHandle(hRadio); } catch { }
+                    try { NativeMethods.BluetoothFindRadioClose(hRadioFind); } catch { }
+                }
+
+                if (radioPresent)
+                {
+                    NativeMethods.BLUETOOTH_DEVICE_SEARCH_PARAMS sp = new NativeMethods.BLUETOOTH_DEVICE_SEARCH_PARAMS
+                    {
+                        dwSize = (uint)Marshal.SizeOf(typeof(NativeMethods.BLUETOOTH_DEVICE_SEARCH_PARAMS)),
+                        fReturnAuthenticated = 1,
+                        fReturnRemembered = 1,
+                        fReturnUnknown = 0,
+                        fReturnConnected = 1,
+                        fIssueInquiry = 0, // Instant cached check (< 1ms), no slow air inquiry!
+                        cTimeoutMultiplier = 0,
+                        hRadio = IntPtr.Zero
+                    };
+                    NativeMethods.BLUETOOTH_DEVICE_INFO di = new NativeMethods.BLUETOOTH_DEVICE_INFO
+                    {
+                        dwSize = (uint)Marshal.SizeOf(typeof(NativeMethods.BLUETOOTH_DEVICE_INFO))
+                    };
+
+                    IntPtr hDevFind = NativeMethods.BluetoothFindFirstDevice(ref sp, ref di);
+                    if (hDevFind != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            do
+                            {
+                                if (di.fConnected != 0)
+                                {
+                                    string key = "BTH_" + di.Address.ToString("X12", CultureInfo.InvariantCulture);
+                                    string name = string.IsNullOrEmpty(di.szName) ? "Bluetooth Device" : di.szName.Trim();
+                                    connected[key] = name;
+                                }
+                            }
+                            while (NativeMethods.BluetoothFindNextDevice(hDevFind, ref di));
+                        }
+                        finally
+                        {
+                            NativeMethods.BluetoothFindDeviceClose(hDevFind);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            // 2. Check Connected Bluetooth LE (BLE) peripherals (BLE Mice, Keyboards, Earbuds) via SetupAPI GUID_BLUETOOTHLE_DEVICE_INTERFACE
+            try
+            {
+                Guid bleGuid = new Guid("781aee18-7733-4ce4-add0-91f41c67b592");
+                IntPtr hDevInfo = NativeMethods.SetupDiGetClassDevsW(
+                    ref bleGuid, null, IntPtr.Zero,
+                    NativeMethods.DIGCF_PRESENT | NativeMethods.DIGCF_DEVICEINTERFACE);
+                if (hDevInfo != IntPtr.Zero && hDevInfo.ToInt64() != -1)
+                {
+                    try
+                    {
+                        StringBuilder nameBuf = new StringBuilder(256);
+                        for (uint idx = 0; idx < 32; idx++)
+                        {
+                            NativeMethods.SP_DEVINFO_DATA devData = new NativeMethods.SP_DEVINFO_DATA
+                            {
+                                cbSize = (uint)Marshal.SizeOf(typeof(NativeMethods.SP_DEVINFO_DATA))
+                            };
+                            if (!NativeMethods.SetupDiEnumDeviceInfo(hDevInfo, idx, ref devData))
+                                break;
+
+                            nameBuf.Length = 0;
+                            uint regType;
+                            uint reqSize;
+                            if (NativeMethods.SetupDiGetDeviceRegistryPropertyW(
+                                hDevInfo, ref devData, NativeMethods.SPDRP_FRIENDLYNAME,
+                                out regType, nameBuf, (uint)nameBuf.Capacity * 2, out reqSize))
+                            {
+                                string bleName = nameBuf.ToString().Trim();
+                                if (!string.IsNullOrEmpty(bleName))
+                                {
+                                    string key = "BLE_" + bleName;
+                                    if (!connected.ContainsKey(key))
+                                        connected[key] = bleName;
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        NativeMethods.SetupDiDestroyDeviceInfoList(hDevInfo);
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return connected;
         }
 
         private void StartOtaBackgroundChecker()

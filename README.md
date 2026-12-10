@@ -19,7 +19,11 @@ Widget **Notch / Dynamic Island** bergaya imut (Kawaii) untuk **Windows 10 / 11*
   - Mendukung **OTA Auto-Update** langsung dari dalam aplikasi (`MochiNotch-macOS.zip`) setiap ada rilis baru di GitHub!
 
 ## ✨ Fitur Utama
-- **Animasi Pegas Halus (60 FPS)** & transparansi per-piksel (`UpdateLayeredWindow`) — area di luar notch 100% tembus klik!
+- **Animasi Pegas Halus (60 FPS)** & transparansi per-piksel (`UpdateLayeredWindow` / `CoreGraphics`) — area di luar notch 100% tembus klik!
+- **⚡📶🎧 Animasi Dynamic Island Status Hardware (*Charging, Wi-Fi & Bluetooth*)**:
+  - **Charger Plug / Unplug**: Animasi baterai terisi + kilat bercahaya saat *charger* dipasang, serta animasi *unplug* saat beralih ke baterai.
+  - **Wi-Fi Connect / Disconnect**: Animasi gelombang sinyal Wi-Fi memancar bertahap beserta nama jaringan/SSID saat tersambung, dan animasi silang saat koneksi terputus.
+  - **Bluetooth Connect / Disconnect**: Animasi gelombang radio + ikon Bluetooth beserta nama perangkat (*TWS / AirPods / Headset / Mouse / Controller*) saat tersambung maupun terputus!
 - **🎵 Deteksi Lagu Real-Time + ♫ Multi-Source Lirik Sinkron (Global, J-Pop, K-Pop & Anime)**:
   - Otomatis mendeteksi **judul lagu / video, nama artis, dan *timeline* detik lagu** yang sedang diputar di **Spotify, YouTube, YouTube Music, Apple Music, SoundCloud, Chrome, Edge, Brave, Firefox, VLC**, dll., lengkap dengan *waveform* yang bergerak mengikuti suara asli Windows (`IAudioMeterInformation`).
   - **♫ 3 Sumber Lirik `.LRC` Otomatis (NetEase Cloud Music + LRCLIB + KuGou Music)**: Mendukung penuh lagu **J-Pop, Anime, Vocaloid, K-Pop, Indonesia, maupun Barat**, lengkap dengan pembersih judul MV Jepang/Korea (`「...」`, `『...』`, `'...' MV`) serta tombol **`[Roma]`** untuk menampilkan lirik **Romaji / Romanisasi Latin** agar mudah ikut menyanyi!
