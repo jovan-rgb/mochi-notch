@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.11.0"
+let AppVersionString = "1.12.0"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -137,6 +137,16 @@ extension NSColor {
         let clamped = max(0.0, min(1.0, factor))
         let rgb = self.usingColorSpace(.sRGB) ?? self
         return NSColor(srgbRed: rgb.redComponent, green: rgb.greenComponent, blue: rgb.blueComponent, alpha: rgb.alphaComponent * clamped)
+    }
+
+    func blendedToward(_ other: NSColor, fraction: CGFloat) -> NSColor {
+        let k = max(0.0, min(1.0, fraction))
+        let a = self.usingColorSpace(.sRGB) ?? self
+        let b = other.usingColorSpace(.sRGB) ?? other
+        return NSColor(srgbRed: a.redComponent + (b.redComponent - a.redComponent) * k,
+                       green: a.greenComponent + (b.greenComponent - a.greenComponent) * k,
+                       blue: a.blueComponent + (b.blueComponent - a.blueComponent) * k,
+                       alpha: a.alphaComponent + (b.alphaComponent - a.alphaComponent) * k)
     }
 }
 
@@ -271,6 +281,20 @@ final class MochiNotchController: NSObject {
     var mascotIndex: Int = 0 // 0: Cat, 1: Bunny, 2: Bear, 3: Frog
     var langIndex: Int = 0   // 0: ID, 1: EN, 2: JA, 3: KO
     var activeTab: NotchTab = .music
+
+    // Dynamic Island-style tab transition (v1.12.0): sliding pill indicator spring,
+    // outgoing/incoming content crossfade + directional slide morph, elastic notch "pop"
+    var displayedTab: NotchTab = .music
+    var outgoingTab: NotchTab? = nil
+    var tabTransitionT: CGFloat = 1 // 0..1 progress of the incoming tab morph (1 = idle)
+    var tabTransitionDir: CGFloat = 1 // +1 moving right (next tabs), -1 moving left
+    var tabPillX: CGFloat = -1 // animated pill indicator X (spring-chases the selected tab)
+    var tabPillVelX: CGFloat = 0
+    var tabPillW: CGFloat = 0
+    var tabPillVelW: CGFloat = 0
+    var tabPop: CGFloat = 0 // elastic size impulse applied to expanded target size on tab change
+    var tabPopVel: CGFloat = 0
+    let tabTransitionDurationSec: CGFloat = 0.34
 
     // Pet states
     var animTime: CGFloat = 0
@@ -1128,13 +1152,30 @@ final class MochiNotchController: NSObject {
             lastAnnouncedTrack = ""
         }
 
+        // Dynamic Island tab morph state: catches every activeTab change (tab bar, goto lyrics, pomodoro finish, file drop, calendar reminder...)
+        if activeTab != displayedTab {
+            outgoingTab = displayedTab
+            tabTransitionDir = (activeTab.rawValue > displayedTab.rawValue) ? 1 : -1
+            displayedTab = activeTab
+            tabTransitionT = 0
+            tabPopVel += 1.35 // tiny elastic impulse -> notch breathes while content morphs
+        }
+        if tabTransitionT < 1 {
+            tabTransitionT = min(1, tabTransitionT + dt / tabTransitionDurationSec)
+            if tabTransitionT >= 1 { outgoingTab = nil }
+        }
+        tabPopVel = (tabPopVel + (0 - tabPop) * 0.16) * 0.74
+        tabPop += tabPopVel
+        if abs(tabPop) < 0.001 && abs(tabPopVel) < 0.001 { tabPop = 0; tabPopVel = 0 }
+
         // Compute target notch dimensions (MacBook physical notch aware!)
         let minNotchW = max(236, hardwareNotchWidth + 68)
         let targetW: CGFloat
         let targetH: CGFloat
         if isExpanded {
-            targetW = 456
-            targetH = 232
+            // Elastic "pop" while tabs morph (peak only ~+17px wide / +5px tall, settles in ~0.4s)
+            targetW = 456 + tabPop * 9
+            targetH = 232 + tabPop * 2.6
         } else if hwEventTimer > 0 {
             targetW = max(384, minNotchW + 124)
             targetH = 55
@@ -1160,6 +1201,25 @@ final class MochiNotchController: NSObject {
         curH += velH
 
         expandBlend = max(0, min(1, (curH - 56) / 155))
+
+        // Sliding tab-pill indicator spring (overshoot ~17%, settles ~0.35s — like iOS / Dynamic Island segmented morph)
+        do {
+            let pLeft = canvasW * 0.5 - curW * 0.5 + 16
+            let pGap: CGFloat = 3.5
+            let pTabW = ((curW - 32) - pGap * 5) / 6
+            let goalX = pLeft + CGFloat(activeTab.rawValue) * (pTabW + pGap)
+            if tabPillX < 0 || expandBlend < 0.05 {
+                tabPillX = goalX
+                tabPillW = pTabW
+                tabPillVelX = 0
+                tabPillVelW = 0
+            } else {
+                tabPillVelX = (tabPillVelX + (goalX - tabPillX) * 0.18) * 0.68
+                tabPillX += tabPillVelX
+                tabPillVelW = (tabPillVelW + (pTabW - tabPillW) * 0.18) * 0.68
+                tabPillW += tabPillVelW
+            }
+        }
 
         petSquashVel = (petSquashVel + (0 - petSquash) * 0.28) * 0.78
         petSquash += petSquashVel
@@ -3124,24 +3184,79 @@ final class MochiNotchController: NSObject {
         ]
         let tabGap: CGFloat = 3.5
         let tabW = (innerW - tabGap * 5) / 6.0
+
+        // Sliding selection pill (spring-chases the active tab; stretches slightly with velocity like liquid Dynamic Island)
+        var pillRect: CGRect
+        if tabPillX >= 0 && tabPillW > 1 {
+            pillRect = CGRect(x: tabPillX, y: 84, width: max(10, tabPillW), height: 26)
+        } else {
+            pillRect = CGRect(x: left + CGFloat(activeTab.rawValue) * (tabW + tabGap), y: 84, width: tabW, height: 26)
+        }
+        let pillStretch = min(9.0, abs(tabPillVelX) * 0.55)
+        pillRect = CGRect(x: pillRect.minX - pillStretch * 0.5, y: 84, width: pillRect.width + pillStretch, height: 26)
+        fillRoundRect(ctx, pillRect, radius: 12, fill: th.accent.withFactor(alpha * 0.94), stroke: th.accent.withFactor(alpha * 0.35))
+
         for i in 0..<6 {
             let tr = CGRect(x: left + CGFloat(i) * (tabW + tabGap), y: 84, width: tabW, height: 26)
             let tid = "tab_\(i)"
             hitZones.append(HitZone(id: tid, rect: tr))
-            let sel = (activeTab.rawValue == i)
-            fillRoundRect(ctx, tr, radius: 12, fill: (sel ? th.accent : (hoveredZoneId == tid ? th.cardHover : th.cardBg)).withFactor(sel ? alpha * 0.94 : alpha))
-            drawText(tabTitles[i], in: tr, font: NSFont.systemFont(ofSize: 9.4, weight: .bold), color: (sel ? rgba(24, 16, 28) : th.textPrimary).withFactor(alpha), align: .center)
+            let overlapW = min(tr.maxX, pillRect.maxX) - max(tr.minX, pillRect.minX)
+            let cover = max(0.0, min(1.0, overlapW / max(1.0, tabW)))
+            let tabBg = (hoveredZoneId == tid && cover < 0.5) ? th.cardHover : th.cardBg
+            let tabFg = th.textPrimary.blendedToward(rgba(24, 16, 28), fraction: cover)
+            fillRoundRect(ctx, tr, radius: 12, fill: tabBg.withFactor(alpha * (1 - cover * 0.85)))
+            drawText(tabTitles[i], in: tr, font: NSFont.systemFont(ofSize: 9.4, weight: .bold), color: tabFg.withFactor(alpha), align: .center)
         }
 
+        // Dynamic Island morph: outgoing slides/fades/scales out, incoming springs in
         let contentRect = CGRect(x: left, y: 117, width: innerW, height: 99)
-        switch activeTab {
-        case .music:    drawMusicTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
-        case .lyrics:   drawLyricsTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
-        case .files:    drawFilesTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
-        case .focus:    drawFocusTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
-        case .calendar: drawCalendarTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
-        case .system:   drawSystemTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
+        if let outgoing = outgoingTab, outgoing != activeTab, tabTransitionT < 1 {
+            let t = max(0.0, min(1.0, tabTransitionT))
+            let inv = 1 - t
+            let easeOut = 1 - inv * inv * inv // easeOutCubic for motion
+            let fadeIn = t * t * (3 - 2 * t) // smoothstep for opacity crossfade
+
+            // Outgoing tab first (directional slide + shrink); its hit zones are discarded afterwards
+            let zoneMark = hitZones.count
+            drawTabContentTransformed(ctx: ctx, th: th, tab: outgoing, area: contentRect, alpha: alpha * (1 - fadeIn),
+                                      offX: -tabTransitionDir * easeOut * 16, offY: -easeOut * 3, scale: 1 - 0.025 * easeOut)
+            if hitZones.count > zoneMark {
+                hitZones.removeLast(hitZones.count - zoneMark)
+            }
+
+            // Incoming tab slides in from the travel direction, rising + settling to full size
+            drawTabContentTransformed(ctx: ctx, th: th, tab: activeTab, area: contentRect, alpha: alpha * fadeIn,
+                                      offX: tabTransitionDir * (1 - easeOut) * 16, offY: (1 - easeOut) * 5, scale: 0.97 + 0.03 * easeOut)
+        } else {
+            drawTabContent(ctx: ctx, th: th, tab: activeTab, area: contentRect, alpha: alpha)
         }
+    }
+
+    private func drawTabContent(ctx: CGContext, th: NotchTheme, tab: NotchTab, area: CGRect, alpha: CGFloat) {
+        switch tab {
+        case .music:    drawMusicTab(ctx: ctx, th: th, area: area, alpha: alpha)
+        case .lyrics:   drawLyricsTab(ctx: ctx, th: th, area: area, alpha: alpha)
+        case .files:    drawFilesTab(ctx: ctx, th: th, area: area, alpha: alpha)
+        case .focus:    drawFocusTab(ctx: ctx, th: th, area: area, alpha: alpha)
+        case .calendar: drawCalendarTab(ctx: ctx, th: th, area: area, alpha: alpha)
+        case .system:   drawSystemTab(ctx: ctx, th: th, area: area, alpha: alpha)
+        }
+    }
+
+    private func drawTabContentTransformed(ctx: CGContext, th: NotchTheme, tab: NotchTab, area: CGRect, alpha: CGFloat, offX: CGFloat, offY: CGFloat, scale: CGFloat) {
+        ctx.saveGState()
+        if abs(offX) > 0.01 || abs(offY) > 0.01 {
+            ctx.translateBy(x: offX, y: offY)
+        }
+        if abs(scale - 1) > 0.001 {
+            let ccx = area.midX
+            let ccy = area.midY
+            ctx.translateBy(x: ccx, y: ccy)
+            ctx.scaleBy(x: scale, y: scale)
+            ctx.translateBy(x: -ccx, y: -ccy)
+        }
+        drawTabContent(ctx: ctx, th: th, tab: tab, area: area, alpha: alpha)
+        ctx.restoreGState()
     }
 
     private func drawMusicTab(ctx: CGContext, th: NotchTheme, area: CGRect, alpha: CGFloat) {

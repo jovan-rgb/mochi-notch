@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.11.0.0")]
+[assembly: AssemblyVersion("1.12.0.0")]
 
 namespace MochiNotch
 {
@@ -750,6 +750,20 @@ namespace MochiNotch
         private const int TabSystem = 5;
         private int activeTab = TabMusic;
 
+        // Dynamic Island-style tab transition (v1.12.0): sliding pill indicator spring,
+        // outgoing/incoming content crossfade + directional slide morph, elastic notch "pop"
+        private int displayedTab = TabMusic;
+        private int outgoingTab = -1;
+        private float tabTransitionT = 1f; // 0..1 progress of the incoming tab morph (1 = idle)
+        private float tabTransitionDir = 1f; // +1 moving right (next tabs), -1 moving left
+        private float tabPillX = -1f; // animated pill indicator X (spring-chases the selected tab)
+        private float tabPillVelX = 0f;
+        private float tabPillW = 0f;
+        private float tabPillVelW = 0f;
+        private float tabPop = 0f; // elastic size impulse applied to expanded target size on tab change
+        private float tabPopVel = 0f;
+        private const float TabTransitionDurationSec = 0.34f;
+
         // Calendar & Daily Activity + Date Notification
         private readonly List<CalendarActivity> calendarActivities = new List<CalendarActivity>();
         private DateTime calDisplayMonth = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1);
@@ -788,7 +802,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.11.0";
+        public const string AppVersionString = "1.12.0";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -3188,6 +3202,24 @@ namespace MochiNotch
             if (!isHovering && !isExpanded)
                 idleSeconds += dt;
 
+            // --- Dynamic Island tab morph state: catches every activeTab change (tab bar, goto lyrics, pomodoro finish, file drop, calendar reminder...) ---
+            if (activeTab != displayedTab)
+            {
+                outgoingTab = displayedTab;
+                tabTransitionDir = (activeTab > displayedTab) ? 1f : -1f;
+                displayedTab = activeTab;
+                tabTransitionT = 0f;
+                tabPopVel += 1.35f; // tiny elastic impulse -> notch breathes while content morphs
+            }
+            if (tabTransitionT < 1f)
+            {
+                tabTransitionT = Math.Min(1f, tabTransitionT + dt / TabTransitionDurationSec);
+                if (tabTransitionT >= 1f) outgoingTab = -1;
+            }
+            tabPopVel = (tabPopVel + (0f - tabPop) * 0.16f) * 0.74f;
+            tabPop += tabPopVel;
+            if (Math.Abs(tabPop) < 0.001f && Math.Abs(tabPopVel) < 0.001f) { tabPop = 0f; tabPopVel = 0f; }
+
             // Hold Ctrl while hovering collapsed notch -> tuck up to 5px so top screen tabs underneath can be clicked!
             bool ctrlDodge = !effectiveBrowserHide && !isExpanded && insideBounds && ((ModifierKeys & Keys.Control) == Keys.Control);
 
@@ -3206,8 +3238,9 @@ namespace MochiNotch
             }
             else if (isExpanded)
             {
-                targetW = Px(456);
-                targetH = Px(232);
+                // Elastic "pop" while tabs morph (peak only ~+17px wide / +5px tall, settles in ~0.4s)
+                targetW = Px(456) + Px(tabPop * 9f);
+                targetH = Px(232) + Px(tabPop * 2.6f);
             }
             else if (hwEventTimer > 0f)
             {
@@ -3239,6 +3272,28 @@ namespace MochiNotch
             curH += velH;
 
             expandBlend = Math.Max(0f, Math.Min(1f, (curH - Px(56)) / Px(155)));
+
+            // Sliding tab-pill indicator spring (overshoot ~17%, settles ~0.35s — like iOS / Dynamic Island segmented morph)
+            {
+                float pLeft = canvasW * 0.5f - curW * 0.5f + Px(16);
+                float pGap = Px(3.5f);
+                float pTabW = ((curW - Px(32)) - pGap * 5f) / 6f;
+                float goalX = pLeft + activeTab * (pTabW + pGap);
+                if (tabPillX < 0f || expandBlend < 0.05f)
+                {
+                    tabPillX = goalX;
+                    tabPillW = pTabW;
+                    tabPillVelX = 0f;
+                    tabPillVelW = 0f;
+                }
+                else
+                {
+                    tabPillVelX = (tabPillVelX + (goalX - tabPillX) * 0.18f) * 0.68f;
+                    tabPillX += tabPillVelX;
+                    tabPillVelW = (tabPillVelW + (pTabW - tabPillW) * 0.18f) * 0.68f;
+                    tabPillW += tabPillVelW;
+                }
+            }
 
             // Pet squash & stretch spring
             petSquashVel = (petSquashVel + (0f - petSquash) * 0.28f) * 0.78f;
@@ -4087,21 +4142,37 @@ namespace MochiNotch
             };
             float tabGap = Px(3.5f);
             float tabW = (innerW - tabGap * 5f) / 6f;
+
+            // Sliding selection pill (spring-chases the active tab; stretches slightly with velocity like liquid Dynamic Island)
+            RectangleF pillRect = (tabPillX >= 0f && tabPillW > 1f)
+                ? new RectangleF(tabPillX, tabY, Math.Max(Px(10), tabPillW), tabH)
+                : new RectangleF(left + activeTab * (tabW + tabGap), tabY, tabW, tabH);
+            float pillStretch = Math.Min(Px(9), Math.Abs(tabPillVelX) * 0.55f);
+            pillRect = new RectangleF(pillRect.X - pillStretch * 0.5f, tabY, pillRect.Width + pillStretch, tabH);
+            using (GraphicsPath pp = BuildRoundRect(pillRect, Px(12)))
+            using (SolidBrush pb = new SolidBrush(WithAlpha(th.Accent, alpha * 0.92f)))
+            using (Pen ppen = new Pen(WithAlpha(th.Accent, alpha * 0.35f), Px(1f)))
+            {
+                g.FillPath(pb, pp);
+                g.DrawPath(ppen, pp);
+            }
+
             for (int i = 0; i < 6; i++)
             {
                 RectangleF tr = new RectangleF(left + i * (tabW + tabGap), tabY, tabW, tabH);
                 string tid = "tab_" + i;
                 hitZones.Add(new HitZone(tid, tr));
-                bool isSel = (activeTab == i);
                 bool isHov = (hoveredZoneId == tid);
 
+                float overlapW = Math.Min(tr.Right, pillRect.Right) - Math.Max(tr.X, pillRect.X);
+                float cover = Math.Max(0f, Math.Min(1f, overlapW / Math.Max(1f, tabW)));
+                Color tabBg = (isHov && cover < 0.5f) ? th.CardHover : th.CardBg;
+                Color tabFg = LerpColor(th.TextPrimary, Color.FromArgb(24, 16, 28), cover);
+
                 using (GraphicsPath tp = BuildRoundRect(tr, Px(12)))
-                using (SolidBrush tb = new SolidBrush(WithAlpha(
-                    isSel ? th.Accent : (isHov ? th.CardHover : th.CardBg),
-                    isSel ? alpha * 0.92f : alpha)))
+                using (SolidBrush tb = new SolidBrush(WithAlpha(tabBg, alpha * (1f - cover * 0.85f))))
                 using (Font tf = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point))
-                using (SolidBrush txtB = new SolidBrush(WithAlpha(
-                    isSel ? Color.FromArgb(24, 16, 28) : th.TextPrimary, alpha)))
+                using (SolidBrush txtB = new SolidBrush(WithAlpha(tabFg, alpha)))
                 {
                     g.FillPath(tb, tp);
                     StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
@@ -4109,20 +4180,68 @@ namespace MochiNotch
                 }
             }
 
-            // --- ACTIVE TAB CONTENT AREA ---
+            // --- ACTIVE TAB CONTENT AREA (Dynamic Island morph: outgoing slides/fades/scales out, incoming springs in) ---
             RectangleF contentRect = new RectangleF(left, Px(117), innerW, Px(99));
-            if (activeTab == TabMusic)
-                DrawMusicAndSnacksTab(g, th, contentRect, alpha);
-            else if (activeTab == TabLyrics)
-                DrawLyricsTab(g, th, contentRect, alpha);
-            else if (activeTab == TabFiles)
-                DrawFileShelfTab(g, th, contentRect, alpha);
-            else if (activeTab == TabFocus)
-                DrawPomodoroTab(g, th, contentRect, alpha);
-            else if (activeTab == TabCalendar)
-                DrawCalendarTab(g, th, contentRect, alpha);
+            if (outgoingTab >= 0 && outgoingTab != activeTab && tabTransitionT < 1f)
+            {
+                float t = Math.Max(0f, Math.Min(1f, tabTransitionT));
+                float easeOut = 1f - (float)Math.Pow(1f - t, 3); // easeOutCubic for motion
+                float fadeIn = t * t * (3f - 2f * t); // smoothstep for opacity crossfade
+
+                // Outgoing tab first (directional slide + shrink); its hit zones are discarded afterwards
+                int zoneMark = hitZones.Count;
+                DrawTabContentTransformed(g, th, outgoingTab, contentRect, alpha * (1f - fadeIn),
+                    -tabTransitionDir * easeOut * Px(16), -easeOut * Px(3), 1f - 0.025f * easeOut);
+                if (hitZones.Count > zoneMark)
+                    hitZones.RemoveRange(zoneMark, hitZones.Count - zoneMark);
+
+                // Incoming tab slides in from the travel direction, rising + settling to full size
+                DrawTabContentTransformed(g, th, activeTab, contentRect, alpha * fadeIn,
+                    tabTransitionDir * (1f - easeOut) * Px(16), (1f - easeOut) * Px(5), 0.97f + 0.03f * easeOut);
+            }
             else
-                DrawSystemStatsTab(g, th, contentRect, alpha);
+            {
+                DrawTabContent(g, th, activeTab, contentRect, alpha);
+            }
+        }
+
+        private void DrawTabContent(Graphics g, NotchTheme th, int tab, RectangleF area, float alpha)
+        {
+            if (tab == TabMusic)
+                DrawMusicAndSnacksTab(g, th, area, alpha);
+            else if (tab == TabLyrics)
+                DrawLyricsTab(g, th, area, alpha);
+            else if (tab == TabFiles)
+                DrawFileShelfTab(g, th, area, alpha);
+            else if (tab == TabFocus)
+                DrawPomodoroTab(g, th, area, alpha);
+            else if (tab == TabCalendar)
+                DrawCalendarTab(g, th, area, alpha);
+            else
+                DrawSystemStatsTab(g, th, area, alpha);
+        }
+
+        private void DrawTabContentTransformed(Graphics g, NotchTheme th, int tab, RectangleF area, float alpha, float offX, float offY, float scale)
+        {
+            GraphicsState st = g.Save();
+            try
+            {
+                if (Math.Abs(offX) > 0.01f || Math.Abs(offY) > 0.01f)
+                    g.TranslateTransform(offX, offY);
+                if (Math.Abs(scale - 1f) > 0.001f)
+                {
+                    float ccx = area.X + area.Width * 0.5f;
+                    float ccy = area.Y + area.Height * 0.5f;
+                    g.TranslateTransform(ccx, ccy);
+                    g.ScaleTransform(scale, scale);
+                    g.TranslateTransform(-ccx, -ccy);
+                }
+                DrawTabContent(g, th, tab, area, alpha);
+            }
+            finally
+            {
+                g.Restore(st);
+            }
         }
 
         private void DrawLyricsTab(Graphics g, NotchTheme th, RectangleF area, float alpha)
@@ -5605,6 +5724,16 @@ namespace MochiNotch
         {
             int a = (int)Math.Round(c.A * Math.Max(0f, Math.Min(1f, factor)));
             return Color.FromArgb(a, c.R, c.G, c.B);
+        }
+
+        private static Color LerpColor(Color a, Color b, float t)
+        {
+            float k = Math.Max(0f, Math.Min(1f, t));
+            return Color.FromArgb(
+                (int)Math.Round(a.A + (b.A - a.A) * k),
+                (int)Math.Round(a.R + (b.R - a.R) * k),
+                (int)Math.Round(a.G + (b.G - a.G) * k),
+                (int)Math.Round(a.B + (b.B - a.B) * k));
         }
 
         private void PushBitmapToLayeredWindow(Bitmap bmp)
