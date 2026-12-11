@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.9.0.0")]
+[assembly: AssemblyVersion("1.10.0.0")]
 
 namespace MochiNotch
 {
@@ -758,12 +758,15 @@ namespace MochiNotch
         private bool autoExpandedByDragApproach = false;
         private bool prePreviewQueriedThisDrag = false;
 
-        // Multi-language (0 = ID, 1 = EN, 2 = JA, 3 = KO)
+        // Multi-language (0 = ID, 1 = EN, 2 = JA, 3 = KO) & Windows Startup Auto-Run
         private int langIndex = 0;
         private const string SettingsRegKey = @"Software\MochiNotch";
+        private const string WindowsRunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string WindowsRunValueName = "MochiNotch";
+        private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.9.0";
+        public const string AppVersionString = "1.10.0";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -1042,6 +1045,7 @@ namespace MochiNotch
             Text = "MochiNotch";
 
             LoadUserSettings();
+            SyncWindowsStartupRegistration();
             LoadCustomIcon();
             PositionOnScreen();
 
@@ -1268,6 +1272,10 @@ namespace MochiNotch
                         object ptsVal = key.GetValue("AffectionPoints");
                         if (ptsVal != null)
                             affectionPoints = Math.Max(0, Math.Min(99, Convert.ToInt32(ptsVal)));
+
+                        object autoStartVal = key.GetValue("AutoStartEnabled");
+                        if (autoStartVal != null)
+                            autoRunAtStartup = (Convert.ToInt32(autoStartVal) != 0);
                         return;
                     }
                 }
@@ -1311,12 +1319,51 @@ namespace MochiNotch
                         key.SetValue("ScreenIndex", screenIndex, RegistryValueKind.DWord);
                         key.SetValue("AffectionLevel", affectionLevel, RegistryValueKind.DWord);
                         key.SetValue("AffectionPoints", affectionPoints, RegistryValueKind.DWord);
+                        key.SetValue("AutoStartEnabled", autoRunAtStartup ? 1 : 0, RegistryValueKind.DWord);
                     }
                 }
             }
             catch
             {
             }
+        }
+
+        private void SyncWindowsStartupRegistration()
+        {
+            try
+            {
+                if (autoRunAtStartup)
+                {
+                    string exePath = Path.GetFullPath(Application.ExecutablePath);
+                    string tempDir = Path.GetFullPath(Path.GetTempPath());
+                    if (!exePath.StartsWith(tempDir, StringComparison.OrdinalIgnoreCase))
+                    {
+                        using (RegistryKey runKey = Registry.CurrentUser.CreateSubKey(WindowsRunRegKey))
+                        {
+                            if (runKey != null)
+                                runKey.SetValue(WindowsRunValueName, "\"" + exePath + "\"", RegistryValueKind.String);
+                        }
+                    }
+                }
+                else
+                {
+                    using (RegistryKey runKey = Registry.CurrentUser.OpenSubKey(WindowsRunRegKey, true))
+                    {
+                        if (runKey != null)
+                            runKey.DeleteValue(WindowsRunValueName, false);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void SetWindowsStartupEnabled(bool enabled)
+        {
+            autoRunAtStartup = enabled;
+            SyncWindowsStartupRegistration();
+            SaveUserSettings();
         }
 
         private void SwitchLanguage(int newLang)
@@ -1383,6 +1430,30 @@ namespace MochiNotch
                 if (isPinned) isExpanded = true;
             };
             menu.Items.Add(itemPin);
+
+            ToolStripMenuItem itemAutoRun = new ToolStripMenuItem(L(
+                "• Jalankan Otomatis Saat Windows Menyala",
+                "• Run Automatically at Windows Startup",
+                "• Windows起動時に自動実行",
+                "• Windows 시작 시 자동 실행"));
+            itemAutoRun.Checked = autoRunAtStartup;
+            itemAutoRun.Click += (s, e) =>
+            {
+                SetWindowsStartupEnabled(!autoRunAtStartup);
+                itemAutoRun.Checked = autoRunAtStartup;
+                SpawnSparkles(4);
+                TriggerPetBounce(0.22f);
+                SetSpeech(autoRunAtStartup
+                    ? L("Siap! MochiNotch akan jalan otomatis saat Windows nyala~ (^ω^) ♥",
+                        "Got it! MochiNotch will auto-start with Windows~ (^ω^) ♥",
+                        "了解！Windows起動時に自動で起動するよ~ (^ω^) ♥",
+                        "알겠어요! Windows 시작 시 자동으로 실행될게요~ (^ω^) ♥")
+                    : L("Oke~ auto-run saat Windows nyala dimatikan ya (•ω•)",
+                        "Okay~ Windows startup auto-run turned off (•ω•)",
+                        "了解〜Windowsの自動起動をオフにしたよ (•ω•)",
+                        "알겠어요~ Windows 자동 실행을 껐어요 (•ω•)"));
+            };
+            menu.Items.Add(itemAutoRun);
 
             menu.Items.Add(new ToolStripSeparator());
 

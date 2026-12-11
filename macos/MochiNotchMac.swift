@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.9.0"
+let AppVersionString = "1.10.0"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -245,6 +245,7 @@ final class MochiNotchController: NSObject {
     var isExpanded: Bool = false
     var isHovering: Bool = false
     var isPinned: Bool = false
+    var autoRunAtLogin: Bool = true
     var isHiddenToMenuBar: Bool = false
     var curW: CGFloat = 240
     var curH: CGFloat = 38
@@ -449,6 +450,7 @@ final class MochiNotchController: NSObject {
 
     func start() {
         loadSettings()
+        syncLaunchAgent()
         setupPanel()
         setupStatusBarItem()
         setupGlobalMonitors()
@@ -583,6 +585,20 @@ final class MochiNotchController: NSObject {
         pinItem.state = isPinned ? .on : .off
         menu.addItem(pinItem)
 
+        let autoRunItem = NSMenuItem(
+            title: L(
+                "• Jalankan Otomatis Saat Mac Menyala",
+                "• Run Automatically at macOS Startup",
+                "• Mac起動時に自動実行",
+                "• Mac 시작 시 자동 실행"
+            ),
+            action: #selector(menuToggleLoginItem),
+            keyEquivalent: ""
+        )
+        autoRunItem.target = self
+        autoRunItem.state = autoRunAtLogin ? .on : .off
+        menu.addItem(autoRunItem)
+
         menu.addItem(NSMenuItem.separator())
 
         // Language submenu
@@ -679,12 +695,6 @@ final class MochiNotchController: NSObject {
         let nextMon = NSMenuItem(title: L("Pindah ke Layar Berikutnya", "Move to Next Display", "次のディスプレイへ移動", "다음 모니터로 이동"), action: #selector(menuNextScreen), keyEquivalent: "")
         nextMon.target = self
         posSub.addItem(nextMon)
-
-        let loginItem = NSMenuItem(title: L("Jalankan Saat Login macOS", "Launch at macOS Login", "macOSログイン時に自動起動", "macOS 로그인 시 자동 실행"), action: #selector(menuToggleLoginItem), keyEquivalent: "")
-        loginItem.target = self
-        loginItem.state = isLaunchAgentInstalled() ? .on : .off
-        posSub.addItem(NSMenuItem.separator())
-        posSub.addItem(loginItem)
 
         posItem.submenu = posSub
         menu.addItem(posItem)
@@ -794,8 +804,19 @@ final class MochiNotchController: NSObject {
     }
 
     @objc private func menuToggleLoginItem() {
-        setLaunchAgentEnabled(!isLaunchAgentInstalled())
+        setLaunchAgentEnabled(!autoRunAtLogin)
         rebuildStatusMenu()
+        spawnSparkles(4)
+        triggerPetBounce(0.22)
+        setSpeech(autoRunAtLogin
+            ? L("Siap! MochiNotch akan jalan otomatis saat Mac nyala~ (^ω^) ♥",
+                "Got it! MochiNotch will auto-start with macOS~ (^ω^) ♥",
+                "了解！Mac起動時に自動で起動するよ~ (^ω^) ♥",
+                "알겠어요! Mac 시작 시 자동으로 실행될게요~ (^ω^) ♥")
+            : L("Oke~ auto-run saat Mac nyala dimatikan ya (•ω•)",
+                "Okay~ macOS login auto-run turned off (•ω•)",
+                "了解〜Macの自動起動をオフにしたよ (•ω•)",
+                "알겠어요~ Mac 자동 실행을 껐어요 (•ω•)"))
     }
 
     @objc private func menuToggleHide() {
@@ -836,15 +857,27 @@ final class MochiNotchController: NSObject {
         return FileManager.default.fileExists(atPath: launchAgentPlistURL().path)
     }
 
-    private func setLaunchAgentEnabled(_ enabled: Bool) {
+    private func isPersistentAppLocation(_ execPath: String) -> Bool {
+        if execPath.hasPrefix("/Volumes/") { return false }
+        if execPath.contains("/AppTranslocation/") { return false }
+        if execPath.hasPrefix("/private/var/folders/") || execPath.hasPrefix("/var/folders/") { return false }
+        return true
+    }
+
+    private func syncLaunchAgent() {
         let plistURL = launchAgentPlistURL()
-        if !enabled {
+        if !autoRunAtLogin {
             try? FileManager.default.removeItem(at: plistURL)
             return
         }
         guard let execPath = Bundle.main.executablePath else { return }
+        guard isPersistentAppLocation(execPath) else { return }
         let dir = plistURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let escapedExec = execPath
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
         let plist = """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -854,14 +887,22 @@ final class MochiNotchController: NSObject {
             <string>com.jovan.mochinotch</string>
             <key>ProgramArguments</key>
             <array>
-                <string>\(execPath)</string>
+                <string>\(escapedExec)</string>
             </array>
             <key>RunAtLoad</key>
             <true/>
+            <key>ProcessType</key>
+            <string>Interactive</string>
         </dict>
         </plist>
         """
         try? plist.write(to: plistURL, atomically: true, encoding: .utf8)
+    }
+
+    private func setLaunchAgentEnabled(_ enabled: Bool) {
+        autoRunAtLogin = enabled
+        syncLaunchAgent()
+        saveSettings()
     }
 
     // MARK: - Persistent Settings (UserDefaults)
@@ -892,6 +933,11 @@ final class MochiNotchController: NSObject {
         if d.object(forKey: "PreferRomanizedLyrics") != nil {
             preferRomanizedLyrics = d.bool(forKey: "PreferRomanizedLyrics")
         }
+        if d.object(forKey: "AutoStartEnabled") != nil {
+            autoRunAtLogin = d.bool(forKey: "AutoStartEnabled")
+        } else {
+            autoRunAtLogin = true
+        }
     }
 
     private func saveSettings() {
@@ -905,6 +951,7 @@ final class MochiNotchController: NSObject {
         d.set(affectionPoints, forKey: "AffectionPoints")
         d.set(showCompactLyrics, forKey: "ShowCompactLyrics")
         d.set(preferRomanizedLyrics, forKey: "PreferRomanizedLyrics")
+        d.set(autoRunAtLogin, forKey: "AutoStartEnabled")
     }
 
     // MARK: - Global Drag & Click-Outside Monitors (Finder File/Folder Proximity Auto-Open!)

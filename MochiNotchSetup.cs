@@ -14,7 +14,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch Setup Installer")]
 [assembly: AssemblyDescription("Installer & Uninstaller for MochiNotch Cute Windows Notch")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.9.0.0")]
+[assembly: AssemblyVersion("1.10.0.0")]
 
 namespace MochiNotchSetup
 {
@@ -22,7 +22,7 @@ namespace MochiNotchSetup
     {
         public const string AppId = "MochiNotch";
         public const string AppDisplayName = "MochiNotch - Cute Windows Notch";
-        public const string AppVersion = "1.9.0";
+        public const string AppVersion = "1.10.0";
         public const string AppPublisher = "MochiNotch";
         public const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MochiNotch";
         public const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -654,12 +654,16 @@ namespace MochiNotchSetup
                 lblStatus.Text = L("Sedang memasang MochiNotch...", "Installing MochiNotch...", "MochiNotchをインストール中...", "MochiNotch 설치 중...");
                 Application.DoEvents();
 
-                // Save chosen language before launching MochiNotch!
+                // Save chosen language & startup preference before launching MochiNotch!
                 try
                 {
                     using (RegistryKey sk = Registry.CurrentUser.CreateSubKey(SetupEngine.SettingsRegKey))
                     {
-                        if (sk != null) sk.SetValue("Language", langIndex, RegistryValueKind.DWord);
+                        if (sk != null)
+                        {
+                            sk.SetValue("Language", langIndex, RegistryValueKind.DWord);
+                            sk.SetValue("AutoStartEnabled", chkStartup.Checked ? 1 : 0, RegistryValueKind.DWord);
+                        }
                     }
                 }
                 catch
