@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.10.0"
+let AppVersionString = "1.11.0"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -27,7 +27,8 @@ enum NotchTab: Int {
     case lyrics = 1
     case files = 2
     case focus = 3
-    case system = 4
+    case calendar = 4
+    case system = 5
 }
 
 enum HardwareEventKind: Int {
@@ -38,6 +39,17 @@ enum HardwareEventKind: Int {
     case wifiDisconnected = 4
     case bluetoothConnected = 5
     case bluetoothDisconnected = 6
+    case calendarReminder = 7
+}
+
+struct CalendarActivity: Codable {
+    var id: String
+    var dateIso: String      // "yyyy-MM-dd"
+    var timeText: String     // "" or "HH:mm"
+    var title: String
+    var isDone: Bool
+    var notifiedDay: String  // "yyyy-MM-dd"
+    var notifiedTime: String // "yyyy-MM-dd HH:mm"
 }
 
 struct NotchTheme {
@@ -305,6 +317,14 @@ final class MochiNotchController: NSObject {
     var pomoLabel: String = "25m"
     var lastPomoTick: Date = Date()
 
+    // Calendar & Daily Activity + Date Notification
+    var calendarActivities: [CalendarActivity] = []
+    var calDisplayMonth: Date = Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: Date())) ?? Date()
+    var calSelectedDate: Date = Calendar.current.startOfDay(for: Date())
+    var calListScroll: Int = 0
+    var isShowingCalendarDialog: Bool = false
+    var lastCalendarCheckDate: Date = .distantPast
+
     // Mac System Stats (CPU / GPU / RAM / Battery)
     var cpuPercent: CGFloat = 10
     var gpuPercent: CGFloat = 0
@@ -450,6 +470,7 @@ final class MochiNotchController: NSObject {
 
     func start() {
         loadSettings()
+        loadCalendarActivities()
         syncLaunchAgent()
         setupPanel()
         setupStatusBarItem()
@@ -972,7 +993,7 @@ final class MochiNotchController: NSObject {
         }
         globalClickOutsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self = self else { return }
-            if self.isExpanded && !self.isPinned && !self.isPerformingFileDragOut && !self.isCursorInsideActiveNotch() {
+            if self.isExpanded && !self.isPinned && !self.isPerformingFileDragOut && !self.isShowingCalendarDialog && !self.isCursorInsideActiveNotch() {
                 self.isExpanded = false
             }
         }
@@ -1061,6 +1082,11 @@ final class MochiNotchController: NSObject {
         if hwEventTimer > 0 {
             hwEventTimer = max(0, hwEventTimer - dt)
             hwEventElapsed += dt
+        }
+
+        if animTime > 2.2 && Date().timeIntervalSince(lastCalendarCheckDate) >= 10.0 {
+            lastCalendarCheckDate = Date()
+            checkCalendarNotifications()
         }
 
         let mouseScreen = NSEvent.mouseLocation
@@ -1303,6 +1329,13 @@ final class MochiNotchController: NSObject {
             let maxRow = max(0, totalRows - 2)
             if deltaY > 0.5 { shelfScrollRow = max(0, shelfScrollRow - 1) }
             else if deltaY < -0.5 { shelfScrollRow = min(maxRow, shelfScrollRow + 1) }
+        } else if isExpanded && activeTab == .calendar {
+            let dayList = activitiesForDate(calSelectedDate)
+            if dayList.count > 3 {
+                let maxScroll = dayList.count - 3
+                if deltaY > 0.5 { calListScroll = max(0, calListScroll - 1) }
+                else if deltaY < -0.5 { calListScroll = min(maxScroll, calListScroll + 1) }
+            }
         }
     }
 
@@ -1311,8 +1344,15 @@ final class MochiNotchController: NSObject {
         case "pet":
             petMascot()
         case "speech":
-            setSpeech(randomCuteQuote())
-            triggerPetBounce(0.20)
+            if hwEventTimer > 0 && activeHwEventKind == .calendarReminder {
+                activeTab = .calendar
+                calSelectedDate = Calendar.current.startOfDay(for: Date())
+                calDisplayMonth = Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: Date())) ?? Date()
+                calListScroll = 0
+            } else {
+                setSpeech(randomCuteQuote())
+                triggerPetBounce(0.20)
+            }
         case "btn_lang":
             switchLanguage(langIndex + 1)
         case "btn_ota":
@@ -1344,9 +1384,24 @@ final class MochiNotchController: NSObject {
         case "tab_1": activeTab = .lyrics
         case "tab_2": activeTab = .files
         case "tab_3": activeTab = .focus
-        case "tab_4":
+        case "tab_4": activeTab = .calendar
+        case "tab_5":
             activeTab = .system
             sampleSystemStats()
+        case "cal_prev_month":
+            calDisplayMonth = Calendar.current.date(byAdding: .month, value: -1, to: calDisplayMonth) ?? calDisplayMonth
+        case "cal_next_month":
+            calDisplayMonth = Calendar.current.date(byAdding: .month, value: 1, to: calDisplayMonth) ?? calDisplayMonth
+        case "cal_today":
+            calSelectedDate = Calendar.current.startOfDay(for: Date())
+            calDisplayMonth = Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: Date())) ?? Date()
+            calListScroll = 0
+        case "cal_add":
+            openAddActivityDialog()
+        case "cal_scroll_up":
+            if calListScroll > 0 { calListScroll -= 1 }
+        case "cal_scroll_down":
+            calListScroll += 1
         case "goto_lyrics":
             activeTab = .lyrics
             triggerPetBounce(0.18)
@@ -1446,6 +1501,22 @@ final class MochiNotchController: NSObject {
                 droppedFiles.remove(at: idx)
                 let maxR = max(0, ((droppedFiles.count + 1) / 2) - 2)
                 if shelfScrollRow > maxR { shelfScrollRow = maxR }
+            } else if id.hasPrefix("cal_day_") {
+                let iso = String(id.dropFirst("cal_day_".count))
+                let df = DateFormatter()
+                df.locale = Locale(identifier: "en_US_POSIX")
+                df.dateFormat = "yyyy-MM-dd"
+                if let picked = df.date(from: iso) {
+                    calSelectedDate = Calendar.current.startOfDay(for: picked)
+                    calDisplayMonth = Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: picked)) ?? calDisplayMonth
+                    calListScroll = 0
+                }
+            } else if id.hasPrefix("cal_toggle_") {
+                let actId = String(id.dropFirst("cal_toggle_".count))
+                toggleCalendarActivityDone(actId)
+            } else if id.hasPrefix("cal_del_") {
+                let actId = String(id.dropFirst("cal_del_".count))
+                deleteCalendarActivity(actId)
             }
         }
     }
@@ -3035,35 +3106,41 @@ final class MochiNotchController: NSObject {
             drawText(speechText, in: bubbleRect.insetBy(dx: 9, dy: 2), font: NSFont.systemFont(ofSize: 10.6), color: th.textPrimary.withFactor(alpha))
         }
 
-        // 5 Localized Tabs
+        // 6 Localized Tabs
         let fileTitle = !droppedFiles.isEmpty
             ? L("• File (\(droppedFiles.count))", "• Files (\(droppedFiles.count))", "• ファイル(\(droppedFiles.count))", "• 파일 (\(droppedFiles.count))")
             : L("• Drop File", "• File Drop", "• ファイル", "• 파일")
+        let todayPendingCal = countPendingActivities(on: Date())
+        let calTitle = todayPendingCal > 0
+            ? L("✦ Agenda(\(todayPendingCal))", "✦ Plan(\(todayPendingCal))", "✦ 予定(\(todayPendingCal))", "✦ 일정(\(todayPendingCal))")
+            : L("✦ Agenda", "✦ Calendar", "✦ カレンダー", "✦ 일정")
         let tabTitles = [
             L("♪ Musik", "♪ Music", "♪ 音楽", "♪ 음악"),
             L("♫ Lirik", "♫ Lyrics", "♫ 歌詞", "♫ 가사"),
             fileTitle,
             L("♥ Fokus", "♥ Focus", "♥ 集中", "♥ 집중"),
+            calTitle,
             L("• Sistem", "• System", "• システム", "• 시스템")
         ]
-        let tabGap: CGFloat = 4
-        let tabW = (innerW - tabGap * 4) / 5.0
-        for i in 0..<5 {
+        let tabGap: CGFloat = 3.5
+        let tabW = (innerW - tabGap * 5) / 6.0
+        for i in 0..<6 {
             let tr = CGRect(x: left + CGFloat(i) * (tabW + tabGap), y: 84, width: tabW, height: 26)
             let tid = "tab_\(i)"
             hitZones.append(HitZone(id: tid, rect: tr))
             let sel = (activeTab.rawValue == i)
             fillRoundRect(ctx, tr, radius: 12, fill: (sel ? th.accent : (hoveredZoneId == tid ? th.cardHover : th.cardBg)).withFactor(sel ? alpha * 0.94 : alpha))
-            drawText(tabTitles[i], in: tr, font: NSFont.systemFont(ofSize: 10.0, weight: .bold), color: (sel ? rgba(24, 16, 28) : th.textPrimary).withFactor(alpha), align: .center)
+            drawText(tabTitles[i], in: tr, font: NSFont.systemFont(ofSize: 9.4, weight: .bold), color: (sel ? rgba(24, 16, 28) : th.textPrimary).withFactor(alpha), align: .center)
         }
 
         let contentRect = CGRect(x: left, y: 117, width: innerW, height: 99)
         switch activeTab {
-        case .music:  drawMusicTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
-        case .lyrics: drawLyricsTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
-        case .files:  drawFilesTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
-        case .focus:  drawFocusTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
-        case .system: drawSystemTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
+        case .music:    drawMusicTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
+        case .lyrics:   drawLyricsTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
+        case .files:    drawFilesTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
+        case .focus:    drawFocusTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
+        case .calendar: drawCalendarTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
+        case .system:   drawSystemTab(ctx: ctx, th: th, area: contentRect, alpha: alpha)
         }
     }
 
@@ -3549,7 +3626,7 @@ final class MochiNotchController: NSObject {
         hwEventTimer = hwEventDurationSec
         hwEventElapsed = 0
 
-        let positive = (kind == .chargerPlugged || kind == .wifiConnected || kind == .bluetoothConnected)
+        let positive = (kind == .chargerPlugged || kind == .wifiConnected || kind == .bluetoothConnected || kind == .calendarReminder)
         if positive {
             happyTimer = 2.0
             triggerPetBounce(0.36)
@@ -3594,6 +3671,12 @@ final class MochiNotchController: NSObject {
             activeHwEventTitle = L("Bluetooth Terputus", "Bluetooth Disconnected", "Bluetooth 切断", "Bluetooth 연결 해제")
             activeHwEventSub = detail.isEmpty ? L("Perangkat Bluetooth Lepas", "Bluetooth Device Disconnected", "デバイス切断", "기기 연결 해제됨") : detail
             spawnColoredBurst(color: activeHwEventColor, symbol: "•", count: 5)
+        case .calendarReminder:
+            activeHwEventColor = rgba(255, 198, 108)
+            activeHwEventBadge = "PLAN"
+            activeHwEventTitle = L("Agenda Hari Ini!", "Today's Agenda!", "今日の予定！", "오늘의 일정!")
+            activeHwEventSub = detail.isEmpty ? L("Ada aktivitas terjadwal hari ini~ ♥", "Scheduled activity today~ ♥", "今日の予定があるよ~ ♥", "오늘 일정이 있어요~ ♥") : detail
+            spawnColoredBurst(color: activeHwEventColor, symbol: "✦", count: 8)
         case .none:
             break
         }
@@ -3766,8 +3849,394 @@ final class MochiNotchController: NSObject {
                 ctx.addLine(to: CGPoint(x: bx - 2.5, y: by + 2.5))
                 ctx.strokePath()
             }
+        } else if kind == .calendarReminder {
+            let cw = r * 0.96
+            let ch = r * 0.88
+            let calBox = CGRect(x: cx - cw * 0.5, y: cy - ch * 0.44, width: cw, height: ch)
+            ctx.setFillColor(col.withFactor(0.92 * alpha).cgColor)
+            ctx.fill(CGRect(x: calBox.minX + 0.5, y: calBox.minY + 0.5, width: calBox.width - 1.0, height: ch * 0.30))
+            ctx.setStrokeColor(rgba(255, 255, 255, 0.95 * alpha).cgColor)
+            ctx.setLineWidth(1.35)
+            ctx.stroke(calBox)
+            ctx.move(to: CGPoint(x: calBox.minX + cw * 0.28, y: calBox.minY - 2.2))
+            ctx.addLine(to: CGPoint(x: calBox.minX + cw * 0.28, y: calBox.minY + 1.5))
+            ctx.move(to: CGPoint(x: calBox.minX + cw * 0.72, y: calBox.minY - 2.2))
+            ctx.addLine(to: CGPoint(x: calBox.minX + cw * 0.72, y: calBox.minY + 1.5))
+            ctx.strokePath()
+            ctx.setFillColor(rgba(255, 255, 255, 0.96 * alpha).cgColor)
+            ctx.fillEllipse(in: CGRect(x: cx - 2.0, y: cy + ch * 0.14 - 2.0, width: 4.0, height: 4.0))
         }
         ctx.restoreGState()
+    }
+
+    // MARK: - Calendar & Daily Activity + Date Notification (macOS)
+    private func calendarFileURL() -> URL {
+        let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = appSup.appendingPathComponent("MochiNotch", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("activities.json")
+    }
+
+    private func loadCalendarActivities() {
+        let url = calendarFileURL()
+        guard let data = try? Data(contentsOf: url) else { return }
+        if let decoded = try? JSONDecoder().decode([CalendarActivity].self, from: data) {
+            calendarActivities = decoded
+        }
+    }
+
+    private func saveCalendarActivities() {
+        let url = calendarFileURL()
+        if let data = try? JSONEncoder().encode(calendarActivities) {
+            try? data.write(to: url)
+        }
+    }
+
+    private func isoDateString(_ date: Date) -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+        return df.string(from: date)
+    }
+
+    private func activitiesForDate(_ date: Date) -> [CalendarActivity] {
+        let iso = isoDateString(date)
+        return calendarActivities
+            .filter { $0.dateIso == iso }
+            .sorted { a, b in
+                if !a.timeText.isEmpty && !b.timeText.isEmpty { return a.timeText < b.timeText }
+                if a.timeText.isEmpty != b.timeText.isEmpty { return !a.timeText.isEmpty }
+                return a.id < b.id
+            }
+    }
+
+    private func countPendingActivities(on date: Date) -> Int {
+        let iso = isoDateString(date)
+        return calendarActivities.filter { $0.dateIso == iso && !$0.isDone }.count
+    }
+
+    private func toggleCalendarActivityDone(_ id: String) {
+        if let idx = calendarActivities.firstIndex(where: { $0.id == id }) {
+            calendarActivities[idx].isDone.toggle()
+            saveCalendarActivities()
+            if calendarActivities[idx].isDone {
+                gainAffection(3)
+                spawnSparkles(5)
+                setSpeech(L("Yeay! Aktivitas selesai~ (^ω^) ♥", "Yay! Activity completed~ (^ω^) ♥", "やった！予定完了だよ~ (^ω^) ♥", "야호! 일정 완료했어요~ (^ω^) ♥"))
+            }
+        }
+    }
+
+    private func deleteCalendarActivity(_ id: String) {
+        calendarActivities.removeAll { $0.id == id }
+        saveCalendarActivities()
+        calListScroll = max(0, calListScroll - 1)
+    }
+
+    private func sendMacNotification(title: String, body: String) {
+        NSSound(named: "Glass")?.play()
+        DispatchQueue.global(qos: .utility).async {
+            let safeTitle = title.replacingOccurrences(of: "\"", with: "'")
+            let safeBody = body.replacingOccurrences(of: "\"", with: "'")
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-e", "display notification \"\(safeBody)\" with title \"\(safeTitle)\""]
+            try? p.run()
+        }
+    }
+
+    private func checkCalendarNotifications() {
+        guard !calendarActivities.isEmpty else { return }
+        let now = Date()
+        let todayIso = isoDateString(now)
+        let hmFmt = DateFormatter()
+        hmFmt.locale = Locale(identifier: "en_US_POSIX")
+        hmFmt.dateFormat = "HH:mm"
+        let nowHm = hmFmt.string(from: now)
+        let nowStamp = "\(todayIso) \(nowHm)"
+        var changed = false
+
+        for i in 0..<calendarActivities.count {
+            if !calendarActivities[i].isDone &&
+                calendarActivities[i].dateIso == todayIso &&
+                !calendarActivities[i].timeText.isEmpty &&
+                calendarActivities[i].timeText == nowHm &&
+                calendarActivities[i].notifiedTime != nowStamp {
+                calendarActivities[i].notifiedTime = nowStamp
+                calendarActivities[i].notifiedDay = todayIso
+                changed = true
+                let detail = "\(calendarActivities[i].timeText) • \(calendarActivities[i].title)"
+                enqueueHardwareEvent(.calendarReminder, detail: detail)
+                sendMacNotification(
+                    title: L("MochiNotch • Pengingat Jam!", "MochiNotch • Time Reminder!", "MochiNotch • 時間リマインダー", "MochiNotch • 시간 알림"),
+                    body: detail
+                )
+            }
+        }
+
+        var dueToday: [CalendarActivity] = []
+        for i in 0..<calendarActivities.count {
+            if !calendarActivities[i].isDone &&
+                calendarActivities[i].dateIso == todayIso &&
+                calendarActivities[i].notifiedDay != todayIso {
+                calendarActivities[i].notifiedDay = todayIso
+                changed = true
+                dueToday.append(calendarActivities[i])
+            }
+        }
+        if !dueToday.isEmpty {
+            let first = dueToday[0]
+            let prefix = first.timeText.isEmpty ? "" : "\(first.timeText) "
+            let summary = dueToday.count == 1
+                ? "\(prefix)\(first.title)"
+                : "\(prefix)\(first.title)" + L(" (+\(dueToday.count - 1) agenda lagi)", " (+\(dueToday.count - 1) more)", " (他\(dueToday.count - 1)件)", " (외 \(dueToday.count - 1)건)")
+            enqueueHardwareEvent(.calendarReminder, detail: summary)
+            sendMacNotification(
+                title: L("MochiNotch • Agenda Hari Ini!", "MochiNotch • Today's Agenda!", "MochiNotch • 今日の予定！", "MochiNotch • 오늘의 일정!"),
+                body: summary
+            )
+        }
+
+        if changed {
+            saveCalendarActivities()
+        }
+    }
+
+    private func openAddActivityDialog() {
+        guard !isShowingCalendarDialog else { return }
+        isShowingCalendarDialog = true
+        defer { isShowingCalendarDialog = false }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = L("Tambah Aktivitas Harian", "Add Daily Activity", "毎日の予定を追加", "일일 활동 추가")
+        let df = DateFormatter()
+        df.dateFormat = "EEE, dd MMM yyyy"
+        alert.informativeText = L("Tanggal: ", "Date: ", "日付: ", "날짜: ") + df.string(from: calSelectedDate)
+        alert.addButton(withTitle: L("Simpan ♥", "Save ♥", "保存 ♥", "저장 ♥"))
+        alert.addButton(withTitle: L("Batal", "Cancel", "キャンセル", "취소"))
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 64))
+        let titleField = NSTextField(frame: NSRect(x: 0, y: 36, width: 300, height: 24))
+        titleField.placeholderString = L("Nama aktivitas / pengingat...", "Activity / reminder title...", "予定タイトル...", "일정 제목...")
+
+        let timeChk = NSButton(checkboxWithTitle: L("Atur Jam Notif:", "Reminder Time:", "通知時刻:", "알림 시간:"), target: nil, action: nil)
+        timeChk.frame = NSRect(x: 0, y: 4, width: 150, height: 22)
+        timeChk.state = .off
+
+        let timePicker = NSDatePicker(frame: NSRect(x: 156, y: 2, width: 100, height: 24))
+        timePicker.datePickerStyle = .textFieldAndStepper
+        timePicker.datePickerElements = .hourMinute
+        timePicker.dateValue = Calendar.current.date(bySettingHour: 9, minute: 0, second: 0, of: Date()) ?? Date()
+
+        container.addSubview(titleField)
+        container.addSubview(timeChk)
+        container.addSubview(timePicker)
+        alert.accessoryView = container
+        alert.window.initialFirstResponder = titleField
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            let title = titleField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty {
+                var timeText = ""
+                if timeChk.state == .on {
+                    let tf = DateFormatter()
+                    tf.locale = Locale(identifier: "en_US_POSIX")
+                    tf.dateFormat = "HH:mm"
+                    timeText = tf.string(from: timePicker.dateValue)
+                }
+                let act = CalendarActivity(
+                    id: String(UUID().uuidString.prefix(10)),
+                    dateIso: isoDateString(calSelectedDate),
+                    timeText: timeText,
+                    title: title,
+                    isDone: false,
+                    notifiedDay: "",
+                    notifiedTime: ""
+                )
+                calendarActivities.append(act)
+                saveCalendarActivities()
+                calListScroll = 0
+                spawnSparkles(5)
+                triggerPetBounce(0.24)
+                let shortDf = DateFormatter()
+                shortDf.dateFormat = "dd MMM"
+                let dStr = shortDf.string(from: calSelectedDate)
+                setSpeech(L(
+                    "Oke! \"\(title)\" dicatat utk \(dStr)~ ♥",
+                    "Saved! \"\(title)\" on \(dStr)~ ♥",
+                    "了解！「\(title)」を \(dStr) に登録したよ~ ♥",
+                    "저장 완료! \(dStr)에 \"\(title)\" 추가했어요~ ♥"
+                ))
+                if Calendar.current.isDateInToday(calSelectedDate) {
+                    checkCalendarNotifications()
+                }
+            }
+        }
+    }
+
+    private func drawCalendarTab(ctx: CGContext, th: NotchTheme, area: CGRect, alpha: CGFloat) {
+        let leftW: CGFloat = 196
+        let gap: CGFloat = 6
+        let calCard = CGRect(x: area.minX, y: area.minY, width: leftW, height: area.height)
+        let actCard = CGRect(x: calCard.maxX + gap, y: area.minY, width: area.width - leftW - gap, height: area.height)
+
+        fillRoundRect(ctx, calCard, radius: 12, fill: th.cardBg.withFactor(alpha))
+        fillRoundRect(ctx, actCard, radius: 12, fill: th.cardBg.withFactor(alpha))
+
+        let cx = calCard.minX + 6
+        let cw = calCard.width - 12
+        let navY = calCard.minY + 4
+        let navH: CGFloat = 15
+
+        let prevR = CGRect(x: cx, y: navY, width: 18, height: navH)
+        let nextR = CGRect(x: cx + cw - 18, y: navY, width: 18, height: navH)
+        let monthR = CGRect(x: prevR.maxX + 2, y: navY, width: cw - 40, height: navH)
+        hitZones.append(HitZone(id: "cal_prev_month", rect: prevR))
+        hitZones.append(HitZone(id: "cal_next_month", rect: nextR))
+        hitZones.append(HitZone(id: "cal_today", rect: monthR))
+
+        let mFmt = DateFormatter()
+        mFmt.dateFormat = "MMM yyyy"
+        let navF = NSFont.systemFont(ofSize: 9.8, weight: .bold)
+        drawText("<", in: prevR, font: navF, color: (hoveredZoneId == "cal_prev_month" ? th.accent : th.textPrimary).withFactor(alpha), align: .center)
+        drawText(">", in: nextR, font: navF, color: (hoveredZoneId == "cal_next_month" ? th.accent : th.textPrimary).withFactor(alpha), align: .center)
+        drawText(mFmt.string(from: calDisplayMonth), in: monthR, font: navF, color: (hoveredZoneId == "cal_today" ? th.accent : th.textPrimary).withFactor(alpha), align: .center)
+
+        let wkLabels = [
+            L("M", "S", "日", "일"),
+            L("S", "M", "月", "월"),
+            L("S", "T", "火", "화"),
+            L("R", "W", "水", "수"),
+            L("K", "T", "木", "목"),
+            L("J", "F", "金", "금"),
+            L("S", "S", "土", "토")
+        ]
+        let colW = cw / 7.0
+        let wkY = navY + navH + 1
+        let wkF = NSFont.systemFont(ofSize: 8.2, weight: .bold)
+        for c in 0..<7 {
+            drawText(wkLabels[c], in: CGRect(x: cx + CGFloat(c) * colW, y: wkY, width: colW, height: 10), font: wkF, color: th.textSecondary.withFactor(alpha * 0.85), align: .center)
+        }
+
+        let cal = Calendar.current
+        let firstDay = cal.date(from: cal.dateComponents([.year, .month], from: calDisplayMonth)) ?? calDisplayMonth
+        let startWeekday = cal.component(.weekday, from: firstDay) - 1 // 0=Sunday
+        let gridStart = cal.date(byAdding: .day, value: -startWeekday, to: firstDay) ?? firstDay
+        let targetMonth = cal.component(.month, from: calDisplayMonth)
+        let gridTop = wkY + 10.5
+        let rowH: CGFloat = 11.2
+        let dayF = NSFont.systemFont(ofSize: 8.8, weight: .bold)
+
+        for r in 0..<6 {
+            for c in 0..<7 {
+                guard let d = cal.date(byAdding: .day, value: r * 7 + c, to: gridStart) else { continue }
+                let cell = CGRect(x: cx + CGFloat(c) * colW + 1, y: gridTop + CGFloat(r) * rowH, width: colW - 2, height: rowH - 0.5)
+                let iso = isoDateString(d)
+                let zid = "cal_day_\(iso)"
+                hitZones.append(HitZone(id: zid, rect: cell))
+
+                let inMonth = (cal.component(.month, from: d) == targetMonth)
+                let isSel = cal.isDate(d, inSameDayAs: calSelectedDate)
+                let isToday = cal.isDateInToday(d)
+                let pendingCnt = countPendingActivities(on: d)
+                let hasAny = pendingCnt > 0 || !activitiesForDate(d).isEmpty
+
+                if isSel {
+                    fillRoundRect(ctx, cell, radius: 4, fill: th.accent.withFactor(alpha * 0.94))
+                } else if isToday {
+                    fillRoundRect(ctx, cell, radius: 4, fill: .clear, stroke: th.accent.withFactor(alpha * 0.85), lineWidth: 1.0)
+                } else if hoveredZoneId == zid {
+                    fillRoundRect(ctx, cell, radius: 4, fill: th.cardHover.withFactor(alpha))
+                }
+
+                let txtCol = isSel ? rgba(24, 16, 28) : (inMonth ? th.textPrimary : th.textSecondary)
+                let txtAlpha = inMonth ? alpha : alpha * 0.42
+                drawText("\(cal.component(.day, from: d))", in: cell, font: dayF, color: txtCol.withFactor(txtAlpha), align: .center)
+
+                if hasAny {
+                    let dotCol = pendingCnt > 0
+                        ? (isSel ? rgba(24, 16, 28) : rgba(255, 198, 108))
+                        : th.textSecondary
+                    ctx.setFillColor(dotCol.withFactor(alpha * 0.95).cgColor)
+                    ctx.fillEllipse(in: CGRect(x: cell.maxX - 4.1, y: cell.maxY - 3.1, width: 2.6, height: 2.6))
+                }
+            }
+        }
+
+        // Right: Selected Date Activities
+        let ax = actCard.minX + 8
+        let aw = actCard.width - 16
+        let topY = actCard.minY + 6
+
+        let dayList = activitiesForDate(calSelectedDate)
+        calListScroll = min(calListScroll, max(0, dayList.count - 3))
+
+        let dFmt = DateFormatter()
+        dFmt.dateFormat = cal.isDateInToday(calSelectedDate) ? "dd MMM" : "EEE, dd MMM"
+        let dayHeader = (cal.isDateInToday(calSelectedDate) ? L("Hari Ini • ", "Today • ", "今日 • ", "오늘 • ") : "") + dFmt.string(from: calSelectedDate)
+        let addBtn = CGRect(x: actCard.maxX - 68, y: topY, width: 60, height: 18)
+        hitZones.append(HitZone(id: "cal_add", rect: addBtn))
+
+        drawText("\(dayHeader) (\(dayList.count))", in: CGRect(x: ax, y: topY, width: aw - 64, height: 18), font: NSFont.systemFont(ofSize: 10.2, weight: .bold), color: th.textPrimary.withFactor(alpha))
+        fillRoundRect(ctx, addBtn, radius: 8, fill: (hoveredZoneId == "cal_add" ? th.accent : th.accentSoft).withFactor(alpha))
+        drawText(L("+ Tambah", "+ Add", "+ 追加", "+ 추가"), in: addBtn, font: NSFont.systemFont(ofSize: 9.6, weight: .bold), color: (hoveredZoneId == "cal_add" ? rgba(24, 16, 28) : th.accent).withFactor(alpha), align: .center)
+
+        let listY = topY + 21
+        if dayList.isEmpty {
+            drawText(
+                L("Belum ada aktivitas di tanggal ini~\nKlik '+ Tambah' untuk buat pengingat!",
+                  "No activities on this date~\nClick '+ Add' to schedule a reminder!",
+                  "この日の予定はありません~\n「+ 追加」から登録できるよ！",
+                  "이 날짜에 일정이 없어요~\n'+ 추가'를 눌러 알림을 등록해보세요!"),
+                in: CGRect(x: ax, y: listY, width: aw, height: 64),
+                font: NSFont.systemFont(ofSize: 9.8),
+                color: th.textSecondary.withFactor(alpha * 0.85),
+                align: .center
+            )
+            return
+        }
+
+        let itemH: CGFloat = 21
+        let itemGap: CGFloat = 2.5
+        let hasMore = dayList.count > 3
+        let rowW = hasMore ? (aw - 16) : aw
+
+        for r in 0..<3 {
+            let idx = calListScroll + r
+            if idx >= dayList.count { break }
+            let act = dayList[idx]
+            let ry = listY + CGFloat(r) * (itemH + itemGap)
+            let rowR = CGRect(x: ax, y: ry, width: rowW, height: itemH)
+            let chkR = CGRect(x: rowR.minX + 2, y: ry + 2, width: 17, height: 17)
+            let delR = CGRect(x: rowR.maxX - 19, y: ry + 2, width: 17, height: 17)
+            hitZones.append(HitZone(id: "cal_toggle_\(act.id)", rect: chkR))
+            hitZones.append(HitZone(id: "cal_del_\(act.id)", rect: delR))
+
+            fillRoundRect(ctx, rowR, radius: 7, fill: rgba(255, 255, 255, 0.08 * alpha))
+            drawText(act.isDone ? "✓" : "○", in: chkR, font: NSFont.systemFont(ofSize: 10.5, weight: .bold), color: (act.isDone ? rgba(118, 232, 168) : th.accent).withFactor(alpha), align: .center)
+            drawText("×", in: delR, font: NSFont.systemFont(ofSize: 10.5, weight: .bold), color: (hoveredZoneId == "cal_del_\(act.id)" ? rgba(255, 118, 144) : th.textSecondary).withFactor(alpha), align: .center)
+
+            var textLeft = chkR.maxX + 3
+            if !act.timeText.isEmpty {
+                let timePill = CGRect(x: textLeft, y: ry + 3, width: 34, height: 15)
+                fillRoundRect(ctx, timePill, radius: 5, fill: th.accentSoft.withFactor(alpha))
+                drawText(act.timeText, in: timePill, font: NSFont.systemFont(ofSize: 8.6, weight: .bold), color: th.accent.withFactor(alpha), align: .center)
+                textLeft = timePill.maxX + 4
+            }
+
+            let titleR = CGRect(x: textLeft, y: ry + 2, width: max(30, delR.minX - textLeft - 2), height: 17)
+            drawText(act.title, in: titleR, font: NSFont.systemFont(ofSize: 9.8, weight: .regular), color: (act.isDone ? th.textSecondary : th.textPrimary).withFactor(alpha))
+        }
+
+        if hasMore {
+            let upR = CGRect(x: actCard.maxX - 20, y: listY, width: 14, height: 30)
+            let dnR = CGRect(x: actCard.maxX - 20, y: listY + 34, width: 14, height: 30)
+            hitZones.append(HitZone(id: "cal_scroll_up", rect: upR))
+            hitZones.append(HitZone(id: "cal_scroll_down", rect: dnR))
+            drawText("▲", in: upR, font: NSFont.systemFont(ofSize: 8.5, weight: .bold), color: th.textSecondary.withFactor(alpha), align: .center)
+            drawText("▼", in: dnR, font: NSFont.systemFont(ofSize: 8.5, weight: .bold), color: th.textSecondary.withFactor(alpha), align: .center)
+        }
     }
 
     private func startConnectivityWatcher() {

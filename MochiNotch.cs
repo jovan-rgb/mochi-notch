@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.10.0.0")]
+[assembly: AssemblyVersion("1.11.0.0")]
 
 namespace MochiNotch
 {
@@ -605,7 +605,19 @@ namespace MochiNotch
         WifiConnected = 3,
         WifiDisconnected = 4,
         BluetoothConnected = 5,
-        BluetoothDisconnected = 6
+        BluetoothDisconnected = 6,
+        CalendarReminder = 7
+    }
+
+    internal sealed class CalendarActivity
+    {
+        public string Id;
+        public string DateIso;      // "yyyy-MM-dd"
+        public string TimeText;     // "" or "HH:mm"
+        public string Title;
+        public bool IsDone;
+        public string NotifiedDay;  // "yyyy-MM-dd"
+        public string NotifiedTime; // "yyyy-MM-dd HH:mm"
     }
 
     internal sealed class PendingHwEvent
@@ -729,13 +741,23 @@ namespace MochiNotch
         private int themeIndex = 0;
         private readonly NotchTheme[] themes;
 
-        // Tabs: 0 = Musik & Mood, 1 = Lirik Sinkron, 2 = Drop File Sementara, 3 = Fokus Timer, 4 = Sistem PC
+        // Tabs: 0 = Musik & Mood, 1 = Lirik Sinkron, 2 = Drop File Sementara, 3 = Fokus Timer, 4 = Kalender & Agenda, 5 = Sistem PC
         private const int TabMusic = 0;
         private const int TabLyrics = 1;
         private const int TabFiles = 2;
         private const int TabFocus = 3;
-        private const int TabSystem = 4;
+        private const int TabCalendar = 4;
+        private const int TabSystem = 5;
         private int activeTab = TabMusic;
+
+        // Calendar & Daily Activity + Date Notification
+        private readonly List<CalendarActivity> calendarActivities = new List<CalendarActivity>();
+        private DateTime calDisplayMonth = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1);
+        private DateTime calSelectedDate = DateTime.Today;
+        private int calListScroll = 0;
+        private bool isShowingCalendarDialog = false;
+        private DateTime lastCalendarCheckUtc = DateTime.MinValue;
+        private string lastCheckedCalendarDay = "";
 
         // Temporary File Drop Shelf ("Kantong File Sementara") + Live Incoming Drop Preview
         private readonly List<DroppedFileItem> droppedFiles = new List<DroppedFileItem>();
@@ -766,7 +788,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.10.0";
+        public const string AppVersionString = "1.11.0";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -1046,6 +1068,7 @@ namespace MochiNotch
 
             LoadUserSettings();
             SyncWindowsStartupRegistration();
+            LoadCalendarActivities();
             LoadCustomIcon();
             PositionOnScreen();
 
@@ -1866,7 +1889,7 @@ namespace MochiNotch
         protected override void OnDeactivate(EventArgs e)
         {
             base.OnDeactivate(e);
-            if (isExpanded && !isPinned && !isPerformingFileDragOut && !isShowingFileDialog)
+            if (isExpanded && !isPinned && !isPerformingFileDragOut && !isShowingFileDialog && !isShowingCalendarDialog)
             {
                 isExpanded = false;
             }
@@ -2154,6 +2177,17 @@ namespace MochiNotch
                 if (shelfScrollRow < 0) shelfScrollRow = 0;
                 if (shelfScrollRow > maxRow) shelfScrollRow = maxRow;
             }
+            else if (isExpanded && activeTab == TabCalendar)
+            {
+                List<CalendarActivity> dayList = GetActivitiesForDate(calSelectedDate);
+                if (dayList.Count > 3)
+                {
+                    int maxScroll = dayList.Count - 3;
+                    calListScroll += (e.Delta > 0) ? -1 : 1;
+                    if (calListScroll < 0) calListScroll = 0;
+                    if (calListScroll > maxScroll) calListScroll = maxScroll;
+                }
+            }
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -2309,8 +2343,18 @@ namespace MochiNotch
                     PetMascot();
                     break;
                 case "speech":
-                    SetSpeech(GetRandomCuteQuote());
-                    TriggerPetBounce(0.20f);
+                    if (hwEventTimer > 0f && activeHwEventKind == HardwareEventKind.CalendarReminder)
+                    {
+                        activeTab = TabCalendar;
+                        calSelectedDate = DateTime.Today;
+                        calDisplayMonth = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1);
+                        calListScroll = 0;
+                    }
+                    else
+                    {
+                        SetSpeech(GetRandomCuteQuote());
+                        TriggerPetBounce(0.20f);
+                    }
                     break;
                 case "btn_lang":
                     SwitchLanguage(langIndex + 1);
@@ -2374,8 +2418,34 @@ namespace MochiNotch
                     autoExpandedByDragApproach = false;
                     isDragOverShelf = false;
                     ClearIncomingDropPreview();
+                    activeTab = TabCalendar;
+                    break;
+                case "tab_5":
+                    autoExpandedByDragApproach = false;
+                    isDragOverShelf = false;
+                    ClearIncomingDropPreview();
                     activeTab = TabSystem;
                     SampleSystemStats();
+                    break;
+                case "cal_prev_month":
+                    calDisplayMonth = calDisplayMonth.AddMonths(-1);
+                    break;
+                case "cal_next_month":
+                    calDisplayMonth = calDisplayMonth.AddMonths(1);
+                    break;
+                case "cal_today":
+                    calSelectedDate = DateTime.Today;
+                    calDisplayMonth = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1);
+                    calListScroll = 0;
+                    break;
+                case "cal_add":
+                    OpenAddActivityDialog();
+                    break;
+                case "cal_scroll_up":
+                    if (calListScroll > 0) calListScroll--;
+                    break;
+                case "cal_scroll_down":
+                    calListScroll++;
                     break;
                 case "goto_lyrics":
                     activeTab = TabLyrics;
@@ -2551,6 +2621,26 @@ namespace MochiNotch
                         {
                             RemoveShelfFileAt(rmIdx);
                         }
+                    }
+                    else if (id != null && id.StartsWith("cal_day_"))
+                    {
+                        DateTime picked;
+                        if (DateTime.TryParseExact(id.Substring("cal_day_".Length), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out picked))
+                        {
+                            calSelectedDate = picked.Date;
+                            calDisplayMonth = new DateTime(picked.Year, picked.Month, 1);
+                            calListScroll = 0;
+                        }
+                    }
+                    else if (id != null && id.StartsWith("cal_toggle_"))
+                    {
+                        string actId = id.Substring("cal_toggle_".Length);
+                        ToggleCalendarActivityDone(actId);
+                    }
+                    else if (id != null && id.StartsWith("cal_del_"))
+                    {
+                        string actId = id.Substring("cal_del_".Length);
+                        DeleteCalendarActivity(actId);
                     }
                     break;
             }
@@ -2991,6 +3081,12 @@ namespace MochiNotch
             {
                 hwEventTimer = Math.Max(0f, hwEventTimer - dt);
                 hwEventElapsed += dt;
+            }
+
+            if (animTime > 2.2f && (DateTime.UtcNow - lastCalendarCheckUtc).TotalSeconds >= 10.0)
+            {
+                lastCalendarCheckUtc = DateTime.UtcNow;
+                CheckCalendarNotifications();
             }
 
             // Announce newly detected playing song/video title ONLY when audio is actually playing!
@@ -3970,23 +4066,28 @@ namespace MochiNotch
                     DrawDangoVector(g, sx, sy, Px(7.5f), alpha);
             }
 
-            // --- TAB BAR (5 Cute Localized Tabs: Music, Synced Lyrics, File Drop, Focus, System) ---
+            // --- TAB BAR (6 Cute Localized Tabs: Music, Synced Lyrics, File Drop, Focus, Calendar, System) ---
             float tabY = Px(84);
             float tabH = Px(26);
             string fileTabTitle = droppedFiles.Count > 0
                 ? L("• File (" + droppedFiles.Count + ")", "• Files (" + droppedFiles.Count + ")", "• ファイル(" + droppedFiles.Count + ")", "• 파일 (" + droppedFiles.Count + ")")
                 : L("• Drop File", "• File Drop", "• ファイル", "• 파일");
+            int todayPendingCal = CountPendingActivitiesForDate(DateTime.Today);
+            string calTabTitle = todayPendingCal > 0
+                ? L("✦ Agenda(" + todayPendingCal + ")", "✦ Plan(" + todayPendingCal + ")", "✦ 予定(" + todayPendingCal + ")", "✦ 일정(" + todayPendingCal + ")")
+                : L("✦ Agenda", "✦ Calendar", "✦ カレンダー", "✦ 일정");
             string[] tabTitles =
             {
                 L("♪ Musik", "♪ Music", "♪ 音楽", "♪ 음악"),
                 L("♫ Lirik", "♫ Lyrics", "♫ 歌詞", "♫ 가사"),
                 fileTabTitle,
                 L("♥ Fokus", "♥ Focus", "♥ 集中", "♥ 집중"),
+                calTabTitle,
                 L("• Sistem", "• System", "• システム", "• 시스템")
             };
-            float tabGap = Px(4);
-            float tabW = (innerW - tabGap * 4f) / 5f;
-            for (int i = 0; i < 5; i++)
+            float tabGap = Px(3.5f);
+            float tabW = (innerW - tabGap * 5f) / 6f;
+            for (int i = 0; i < 6; i++)
             {
                 RectangleF tr = new RectangleF(left + i * (tabW + tabGap), tabY, tabW, tabH);
                 string tid = "tab_" + i;
@@ -3998,12 +4099,12 @@ namespace MochiNotch
                 using (SolidBrush tb = new SolidBrush(WithAlpha(
                     isSel ? th.Accent : (isHov ? th.CardHover : th.CardBg),
                     isSel ? alpha * 0.92f : alpha)))
-                using (Font tf = new Font("Segoe UI", 7.8f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font tf = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point))
                 using (SolidBrush txtB = new SolidBrush(WithAlpha(
                     isSel ? Color.FromArgb(24, 16, 28) : th.TextPrimary, alpha)))
                 {
                     g.FillPath(tb, tp);
-                    StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                    StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
                     g.DrawString(tabTitles[i], tf, txtB, tr, cfmt);
                 }
             }
@@ -4018,6 +4119,8 @@ namespace MochiNotch
                 DrawFileShelfTab(g, th, contentRect, alpha);
             else if (activeTab == TabFocus)
                 DrawPomodoroTab(g, th, contentRect, alpha);
+            else if (activeTab == TabCalendar)
+                DrawCalendarTab(g, th, contentRect, alpha);
             else
                 DrawSystemStatsTab(g, th, contentRect, alpha);
         }
@@ -8089,7 +8192,8 @@ namespace MochiNotch
 
             bool isPositive = (kind == HardwareEventKind.ChargerPlugged ||
                                kind == HardwareEventKind.WifiConnected ||
-                               kind == HardwareEventKind.BluetoothConnected);
+                               kind == HardwareEventKind.BluetoothConnected ||
+                               kind == HardwareEventKind.CalendarReminder);
 
             if (isPositive)
             {
@@ -8151,6 +8255,16 @@ namespace MochiNotch
                         ? detail
                         : L("Perangkat Bluetooth Lepas", "Bluetooth Device Disconnected", "デバイス切断", "기기 연결 해제됨");
                     SpawnColoredBurst(activeHwEventColor, "•", 5);
+                    break;
+
+                case HardwareEventKind.CalendarReminder:
+                    activeHwEventColor = Color.FromArgb(255, 198, 108);
+                    activeHwEventBadge = "PLAN";
+                    activeHwEventTitle = L("Agenda Hari Ini!", "Today's Agenda!", "今日の予定！", "오늘의 일정!");
+                    activeHwEventSub = !string.IsNullOrEmpty(detail)
+                        ? detail
+                        : L("Ada aktivitas terjadwal hari ini~ ♥", "Scheduled activity today~ ♥", "今日の予定があるよ~ ♥", "오늘 일정이 있어요~ ♥");
+                    SpawnColoredBurst(activeHwEventColor, "✦", 8);
                     break;
             }
 
@@ -8395,6 +8509,607 @@ namespace MochiNotch
                         g.DrawLine(xp, bx - d, by - d, bx + d, by + d);
                         g.DrawLine(xp, bx + d, by - d, bx - d, by + d);
                     }
+                }
+            }
+            else if (kind == HardwareEventKind.CalendarReminder)
+            {
+                float cw = r * 0.96f;
+                float ch = r * 0.88f;
+                RectangleF calBox = new RectangleF(cx - cw * 0.5f, cy - ch * 0.44f, cw, ch);
+                using (Pen cp = new Pen(WithAlpha(Color.White, alpha * 0.95f), Px(1.35f)))
+                using (SolidBrush topB = new SolidBrush(WithAlpha(col, alpha * 0.92f)))
+                using (SolidBrush dotB = new SolidBrush(WithAlpha(Color.White, alpha * 0.96f)))
+                {
+                    g.FillRectangle(topB, calBox.X + Px(0.5f), calBox.Y + Px(0.5f), calBox.Width - Px(1f), ch * 0.30f);
+                    g.DrawRectangle(cp, calBox.X, calBox.Y, calBox.Width, calBox.Height);
+                    g.DrawLine(cp, calBox.X + cw * 0.28f, calBox.Y - Px(2.2f), calBox.X + cw * 0.28f, calBox.Y + Px(1.5f));
+                    g.DrawLine(cp, calBox.X + cw * 0.72f, calBox.Y - Px(2.2f), calBox.X + cw * 0.72f, calBox.Y + Px(1.5f));
+                    float dotR = Px(2.0f);
+                    g.FillEllipse(dotB, cx - dotR, cy + ch * 0.14f - dotR, dotR * 2f, dotR * 2f);
+                }
+            }
+        }
+
+        // =========================================================================
+        // Calendar & Daily Activity + Date Notification Engine (Windows)
+        // =========================================================================
+
+        private string GetCalendarFilePath()
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MochiNotch");
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            return Path.Combine(dir, "activities.tsv");
+        }
+
+        private void LoadCalendarActivities()
+        {
+            calendarActivities.Clear();
+            try
+            {
+                string path = GetCalendarFilePath();
+                if (!File.Exists(path)) return;
+                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+                foreach (string line in lines)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    string[] p = line.Split('\t');
+                    if (p.Length < 6) continue;
+                    calendarActivities.Add(new CalendarActivity
+                    {
+                        Id = p[0],
+                        DateIso = p[1],
+                        TimeText = p[2],
+                        IsDone = (p[3] == "1"),
+                        NotifiedDay = p[4],
+                        NotifiedTime = p.Length > 6 ? p[5] : "",
+                        Title = p.Length > 6 ? p[6] : p[5]
+                    });
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void SaveCalendarActivities()
+        {
+            try
+            {
+                string path = GetCalendarFilePath();
+                List<string> lines = new List<string>(calendarActivities.Count);
+                for (int i = 0; i < calendarActivities.Count; i++)
+                {
+                    CalendarActivity a = calendarActivities[i];
+                    string cleanTitle = (a.Title ?? "").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();
+                    lines.Add(string.Join("\t", new string[]
+                    {
+                        a.Id ?? "",
+                        a.DateIso ?? "",
+                        a.TimeText ?? "",
+                        a.IsDone ? "1" : "0",
+                        a.NotifiedDay ?? "",
+                        a.NotifiedTime ?? "",
+                        cleanTitle
+                    }));
+                }
+                File.WriteAllLines(path, lines.ToArray(), Encoding.UTF8);
+            }
+            catch
+            {
+            }
+        }
+
+        private List<CalendarActivity> GetActivitiesForDate(DateTime date)
+        {
+            string iso = date.ToString("yyyy-MM-dd");
+            List<CalendarActivity> list = new List<CalendarActivity>();
+            for (int i = 0; i < calendarActivities.Count; i++)
+            {
+                if (calendarActivities[i].DateIso == iso)
+                    list.Add(calendarActivities[i]);
+            }
+            list.Sort((a, b) =>
+            {
+                bool aHasTime = !string.IsNullOrEmpty(a.TimeText);
+                bool bHasTime = !string.IsNullOrEmpty(b.TimeText);
+                if (aHasTime && bHasTime) return string.CompareOrdinal(a.TimeText, b.TimeText);
+                if (aHasTime != bHasTime) return aHasTime ? -1 : 1;
+                return string.CompareOrdinal(a.Id, b.Id);
+            });
+            return list;
+        }
+
+        private int CountPendingActivitiesForDate(DateTime date)
+        {
+            string iso = date.ToString("yyyy-MM-dd");
+            int cnt = 0;
+            for (int i = 0; i < calendarActivities.Count; i++)
+            {
+                if (calendarActivities[i].DateIso == iso && !calendarActivities[i].IsDone)
+                    cnt++;
+            }
+            return cnt;
+        }
+
+        private void ToggleCalendarActivityDone(string id)
+        {
+            for (int i = 0; i < calendarActivities.Count; i++)
+            {
+                if (calendarActivities[i].Id == id)
+                {
+                    calendarActivities[i].IsDone = !calendarActivities[i].IsDone;
+                    SaveCalendarActivities();
+                    if (calendarActivities[i].IsDone)
+                    {
+                        AddAffection(3);
+                        SpawnSparkles(5);
+                        SetSpeech(L("Yeay! Aktivitas selesai~ (^ω^) ♥", "Yay! Activity completed~ (^ω^) ♥", "やった！予定完了だよ~ (^ω^) ♥", "야호! 일정 완료했어요~ (^ω^) ♥"));
+                    }
+                    break;
+                }
+            }
+        }
+
+        private void DeleteCalendarActivity(string id)
+        {
+            for (int i = calendarActivities.Count - 1; i >= 0; i--)
+            {
+                if (calendarActivities[i].Id == id)
+                {
+                    calendarActivities.RemoveAt(i);
+                    SaveCalendarActivities();
+                    calListScroll = Math.Max(0, calListScroll - 1);
+                    break;
+                }
+            }
+        }
+
+        private void CheckCalendarNotifications()
+        {
+            if (calendarActivities.Count == 0) return;
+            DateTime now = DateTime.Now;
+            string todayIso = now.ToString("yyyy-MM-dd");
+            string nowHm = now.ToString("HH:mm");
+            string nowStamp = todayIso + " " + nowHm;
+            bool changed = false;
+
+            // Midnight rollover reset helper
+            if (lastCheckedCalendarDay != todayIso)
+            {
+                lastCheckedCalendarDay = todayIso;
+            }
+
+            // 1. Exact time reminders for today
+            for (int i = 0; i < calendarActivities.Count; i++)
+            {
+                CalendarActivity a = calendarActivities[i];
+                if (!a.IsDone && a.DateIso == todayIso && !string.IsNullOrEmpty(a.TimeText) && a.TimeText == nowHm && a.NotifiedTime != nowStamp)
+                {
+                    a.NotifiedTime = nowStamp;
+                    a.NotifiedDay = todayIso;
+                    changed = true;
+                    string detail = a.TimeText + " • " + a.Title;
+                    EnqueueHardwareEvent(HardwareEventKind.CalendarReminder, detail);
+                    try
+                    {
+                        if (trayIcon != null)
+                            trayIcon.ShowBalloonTip(6000, L("MochiNotch • Pengingat Jam!", "MochiNotch • Time Reminder!", "MochiNotch • 時間リマインダー", "MochiNotch • 시간 알림"), detail, ToolTipIcon.Info);
+                        System.Media.SystemSounds.Asterisk.Play();
+                    }
+                    catch { }
+                }
+            }
+
+            // 2. Date-arrival summary reminder (fires once per day per unfinished activity)
+            List<CalendarActivity> dueToday = new List<CalendarActivity>();
+            for (int i = 0; i < calendarActivities.Count; i++)
+            {
+                CalendarActivity a = calendarActivities[i];
+                if (!a.IsDone && a.DateIso == todayIso && a.NotifiedDay != todayIso)
+                {
+                    a.NotifiedDay = todayIso;
+                    changed = true;
+                    dueToday.Add(a);
+                }
+            }
+            if (dueToday.Count > 0)
+            {
+                CalendarActivity first = dueToday[0];
+                string prefix = string.IsNullOrEmpty(first.TimeText) ? "" : (first.TimeText + " ");
+                string summary = dueToday.Count == 1
+                    ? (prefix + first.Title)
+                    : (prefix + first.Title + L(" (+" + (dueToday.Count - 1) + " agenda lagi)", " (+" + (dueToday.Count - 1) + " more)", " (他" + (dueToday.Count - 1) + "件)", " (외 " + (dueToday.Count - 1) + "건)"));
+                EnqueueHardwareEvent(HardwareEventKind.CalendarReminder, summary);
+                try
+                {
+                    if (trayIcon != null)
+                        trayIcon.ShowBalloonTip(6000, L("MochiNotch • Agenda Hari Ini!", "MochiNotch • Today's Agenda!", "MochiNotch • 今日の予定！", "MochiNotch • 오늘의 일정!"), summary, ToolTipIcon.Info);
+                    System.Media.SystemSounds.Asterisk.Play();
+                }
+                catch { }
+            }
+
+            if (changed) SaveCalendarActivities();
+        }
+
+        private void OpenAddActivityDialog()
+        {
+            if (isShowingCalendarDialog) return;
+            isShowingCalendarDialog = true;
+            try
+            {
+                NotchTheme th = themes[themeIndex];
+                using (Form dlg = new Form())
+                {
+                    dlg.Text = L("Tambah Aktivitas Harian", "Add Daily Activity", "毎日の予定を追加", "일일 활동 추가");
+                    dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                    dlg.MaximizeBox = false;
+                    dlg.MinimizeBox = false;
+                    dlg.StartPosition = FormStartPosition.CenterScreen;
+                    dlg.ClientSize = new Size(340, 175);
+                    dlg.TopMost = true;
+                    dlg.BackColor = Color.FromArgb(28, 22, 38);
+                    dlg.ForeColor = Color.White;
+
+                    Label lblDate = new Label
+                    {
+                        Text = L("Tanggal: ", "Date: ", "日付: ", "날짜: ") + calSelectedDate.ToString("ddd, dd MMM yyyy"),
+                        Location = new Point(16, 14),
+                        Size = new Size(308, 20),
+                        Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                        ForeColor = th.Accent
+                    };
+                    Label lblTitle = new Label
+                    {
+                        Text = L("Nama Aktivitas / Pengingat:", "Activity / Reminder Title:", "予定タイトル:", "활동 / 알림 제목:"),
+                        Location = new Point(16, 40),
+                        Size = new Size(308, 18),
+                        Font = new Font("Segoe UI", 8.5f)
+                    };
+                    TextBox txtTitle = new TextBox
+                    {
+                        Location = new Point(16, 61),
+                        Size = new Size(308, 24),
+                        Font = new Font("Segoe UI", 9.5f),
+                        BackColor = Color.FromArgb(44, 36, 58),
+                        ForeColor = Color.White,
+                        BorderStyle = BorderStyle.FixedSingle
+                    };
+
+                    CheckBox chkTime = new CheckBox
+                    {
+                        Text = L("Atur Jam Notif:", "Reminder Time:", "通知時刻:", "알림 시간:"),
+                        Location = new Point(16, 97),
+                        Size = new Size(132, 22),
+                        Font = new Font("Segoe UI", 8.8f),
+                        Checked = false
+                    };
+                    DateTimePicker dtpTime = new DateTimePicker
+                    {
+                        Location = new Point(154, 95),
+                        Size = new Size(86, 24),
+                        Format = DateTimePickerFormat.Custom,
+                        CustomFormat = "HH:mm",
+                        ShowUpDown = true,
+                        Enabled = false,
+                        Value = DateTime.Today.AddHours(9)
+                    };
+                    chkTime.CheckedChanged += (s, e) => { dtpTime.Enabled = chkTime.Checked; };
+
+                    Button btnSave = new Button
+                    {
+                        Text = L("Simpan ♥", "Save ♥", "保存 ♥", "저장 ♥"),
+                        DialogResult = DialogResult.OK,
+                        Location = new Point(146, 134),
+                        Size = new Size(86, 28),
+                        BackColor = th.Accent,
+                        ForeColor = Color.FromArgb(24, 16, 28),
+                        FlatStyle = FlatStyle.Flat,
+                        Font = new Font("Segoe UI", 9f, FontStyle.Bold)
+                    };
+                    btnSave.FlatAppearance.BorderSize = 0;
+
+                    Button btnCancel = new Button
+                    {
+                        Text = L("Batal", "Cancel", "キャンセル", "취소"),
+                        DialogResult = DialogResult.Cancel,
+                        Location = new Point(238, 134),
+                        Size = new Size(86, 28),
+                        BackColor = Color.FromArgb(56, 48, 70),
+                        ForeColor = Color.White,
+                        FlatStyle = FlatStyle.Flat,
+                        Font = new Font("Segoe UI", 9f)
+                    };
+                    btnCancel.FlatAppearance.BorderSize = 0;
+
+                    dlg.Controls.AddRange(new Control[] { lblDate, lblTitle, txtTitle, chkTime, dtpTime, btnSave, btnCancel });
+                    dlg.AcceptButton = btnSave;
+                    dlg.CancelButton = btnCancel;
+                    dlg.Shown += (s, e) => { dlg.Activate(); txtTitle.Focus(); };
+
+                    if (dlg.ShowDialog(this) == DialogResult.OK)
+                    {
+                        string title = (txtTitle.Text ?? "").Trim();
+                        if (!string.IsNullOrEmpty(title))
+                        {
+                            string timeStr = chkTime.Checked ? dtpTime.Value.ToString("HH:mm") : "";
+                            calendarActivities.Add(new CalendarActivity
+                            {
+                                Id = Guid.NewGuid().ToString("N").Substring(0, 10),
+                                DateIso = calSelectedDate.ToString("yyyy-MM-dd"),
+                                TimeText = timeStr,
+                                Title = title,
+                                IsDone = false,
+                                NotifiedDay = "",
+                                NotifiedTime = ""
+                            });
+                            SaveCalendarActivities();
+                            calListScroll = 0;
+                            SpawnSparkles(5);
+                            TriggerPetBounce(0.24f);
+                            SetSpeech(L(
+                                "Oke! \"" + title + "\" dicatat utk " + calSelectedDate.ToString("dd MMM") + "~ ♥",
+                                "Saved! \"" + title + "\" on " + calSelectedDate.ToString("MMM dd") + "~ ♥",
+                                "了解！「" + title + "」を " + calSelectedDate.ToString("MM/dd") + " に登録したよ~ ♥",
+                                "저장 완료! " + calSelectedDate.ToString("MM/dd") + "에 \"" + title + "\" 추가했어요~ ♥"));
+                            if (calSelectedDate.Date == DateTime.Today)
+                            {
+                                CheckCalendarNotifications();
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                isShowingCalendarDialog = false;
+            }
+        }
+
+        private void DrawCalendarTab(Graphics g, NotchTheme th, RectangleF area, float alpha)
+        {
+            float leftW = Px(196);
+            float gap = Px(6);
+            RectangleF calCard = new RectangleF(area.X, area.Y, leftW, area.Height);
+            RectangleF actCard = new RectangleF(calCard.Right + gap, area.Y, area.Width - leftW - gap, area.Height);
+
+            using (GraphicsPath cp = BuildRoundRect(calCard, Px(12)))
+            using (GraphicsPath ap = BuildRoundRect(actCard, Px(12)))
+            using (SolidBrush cb = new SolidBrush(WithAlpha(th.CardBg, alpha)))
+            {
+                g.FillPath(cb, cp);
+                g.FillPath(cb, ap);
+            }
+
+            // --- LEFT: MINI MONTH CALENDAR ---
+            float cx = calCard.X + Px(6);
+            float cw = calCard.Width - Px(12);
+            float navY = calCard.Y + Px(4);
+            float navH = Px(15);
+
+            RectangleF prevR = new RectangleF(cx, navY, Px(18), navH);
+            RectangleF nextR = new RectangleF(cx + cw - Px(18), navY, Px(18), navH);
+            RectangleF monthR = new RectangleF(prevR.Right + Px(2), navY, cw - Px(40), navH);
+            hitZones.Add(new HitZone("cal_prev_month", prevR));
+            hitZones.Add(new HitZone("cal_next_month", nextR));
+            hitZones.Add(new HitZone("cal_today", monthR));
+
+            using (Font nf = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush nb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+            using (SolidBrush ab = new SolidBrush(WithAlpha(th.Accent, alpha)))
+            {
+                StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                g.DrawString("<", nf, hoveredZoneId == "cal_prev_month" ? ab : nb, prevR, cfmt);
+                g.DrawString(">", nf, hoveredZoneId == "cal_next_month" ? ab : nb, nextR, cfmt);
+                g.DrawString(calDisplayMonth.ToString("MMM yyyy"), nf, hoveredZoneId == "cal_today" ? ab : nb, monthR, cfmt);
+            }
+
+            string[] wkLabels =
+            {
+                L("M", "S", "日", "일"),
+                L("S", "M", "月", "월"),
+                L("S", "T", "火", "화"),
+                L("R", "W", "水", "수"),
+                L("K", "T", "木", "목"),
+                L("J", "F", "金", "금"),
+                L("S", "S", "土", "토")
+            };
+            float colW = cw / 7f;
+            float wkY = navY + navH + Px(1);
+            using (Font wf = new Font("Segoe UI", 6.2f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush wb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * 0.85f)))
+            {
+                StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                for (int c = 0; c < 7; c++)
+                {
+                    g.DrawString(wkLabels[c], wf, wb, new RectangleF(cx + c * colW, wkY, colW, Px(10)), cfmt);
+                }
+            }
+
+            DateTime firstDay = new DateTime(calDisplayMonth.Year, calDisplayMonth.Month, 1);
+            int startOffset = (int)firstDay.DayOfWeek; // 0=Sunday
+            DateTime gridStart = firstDay.AddDays(-startOffset);
+            float gridTop = wkY + Px(10.5f);
+            float rowH = Px(11.2f);
+            using (Font df = new Font("Segoe UI", 6.6f, FontStyle.Bold, GraphicsUnit.Point))
+            {
+                StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                for (int r = 0; r < 6; r++)
+                {
+                    for (int c = 0; c < 7; c++)
+                    {
+                        DateTime d = gridStart.AddDays(r * 7 + c);
+                        RectangleF cell = new RectangleF(cx + c * colW + Px(1), gridTop + r * rowH, colW - Px(2), rowH - Px(0.5f));
+                        string iso = d.ToString("yyyy-MM-dd");
+                        string zid = "cal_day_" + iso;
+                        hitZones.Add(new HitZone(zid, cell));
+
+                        bool inMonth = (d.Month == calDisplayMonth.Month);
+                        bool isSel = (d.Date == calSelectedDate.Date);
+                        bool isToday = (d.Date == DateTime.Today);
+                        int pendingCnt = CountPendingActivitiesForDate(d);
+                        bool hasAny = pendingCnt > 0 || GetActivitiesForDate(d).Count > 0;
+
+                        if (isSel)
+                        {
+                            using (GraphicsPath sp = BuildRoundRect(cell, Px(4)))
+                            using (SolidBrush sb = new SolidBrush(WithAlpha(th.Accent, alpha * 0.92f)))
+                            {
+                                g.FillPath(sb, sp);
+                            }
+                        }
+                        else if (isToday)
+                        {
+                            using (GraphicsPath tp = BuildRoundRect(cell, Px(4)))
+                            using (Pen tpen = new Pen(WithAlpha(th.Accent, alpha * 0.85f), Px(1f)))
+                            {
+                                g.DrawPath(tpen, tp);
+                            }
+                        }
+                        else if (hoveredZoneId == zid)
+                        {
+                            using (GraphicsPath hp = BuildRoundRect(cell, Px(4)))
+                            using (SolidBrush hb = new SolidBrush(WithAlpha(th.CardHover, alpha)))
+                            {
+                                g.FillPath(hb, hp);
+                            }
+                        }
+
+                        Color txtCol = isSel ? Color.FromArgb(24, 16, 28) : (inMonth ? th.TextPrimary : th.TextSecondary);
+                        float txtAlpha = inMonth ? alpha : alpha * 0.42f;
+                        using (SolidBrush tb = new SolidBrush(WithAlpha(txtCol, txtAlpha)))
+                        {
+                            g.DrawString(d.Day.ToString(), df, tb, cell, cfmt);
+                        }
+
+                        if (hasAny)
+                        {
+                            Color dotCol = pendingCnt > 0
+                                ? (isSel ? Color.FromArgb(24, 16, 28) : Color.FromArgb(255, 198, 108))
+                                : th.TextSecondary;
+                            using (SolidBrush db = new SolidBrush(WithAlpha(dotCol, alpha * 0.95f)))
+                            {
+                                float ds = Px(2.6f);
+                                g.FillEllipse(db, cell.Right - ds - Px(1.5f), cell.Bottom - ds - Px(0.5f), ds, ds);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- RIGHT: SELECTED DATE ACTIVITIES ---
+            float ax = actCard.X + Px(8);
+            float aw = actCard.Width - Px(16);
+            float topY = actCard.Y + Px(6);
+
+            List<CalendarActivity> dayList = GetActivitiesForDate(calSelectedDate);
+            if (calListScroll > Math.Max(0, dayList.Count - 3)) calListScroll = Math.Max(0, dayList.Count - 3);
+
+            string dayHeader = (calSelectedDate.Date == DateTime.Today)
+                ? L("Hari Ini • ", "Today • ", "今日 • ", "오늘 • ") + calSelectedDate.ToString("dd MMM")
+                : calSelectedDate.ToString("ddd, dd MMM");
+            RectangleF addBtn = new RectangleF(actCard.Right - Px(68), topY, Px(60), Px(18));
+            hitZones.Add(new HitZone("cal_add", addBtn));
+            using (GraphicsPath ap2 = BuildRoundRect(addBtn, Px(8)))
+            using (SolidBrush ab2 = new SolidBrush(WithAlpha(hoveredZoneId == "cal_add" ? th.Accent : th.AccentSoft, alpha)))
+            using (Font hf = new Font("Segoe UI", 7.6f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font bf = new Font("Segoe UI", 7.1f, FontStyle.Bold, GraphicsUnit.Point))
+            using (SolidBrush hb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+            using (SolidBrush abTxt = new SolidBrush(WithAlpha(hoveredZoneId == "cal_add" ? Color.FromArgb(24, 16, 28) : th.Accent, alpha)))
+            {
+                g.DrawString(dayHeader + " (" + dayList.Count + ")", hf, hb, new RectangleF(ax, topY, aw - Px(64), Px(18)));
+                g.FillPath(ab2, ap2);
+                StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                g.DrawString(L("+ Tambah", "+ Add", "+ 追加", "+ 추가"), bf, abTxt, addBtn, cfmt);
+            }
+
+            float listY = topY + Px(21);
+            if (dayList.Count == 0)
+            {
+                using (Font ef = new Font("Segoe UI", 7.6f, FontStyle.Regular, GraphicsUnit.Point))
+                using (SolidBrush eb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * 0.85f)))
+                {
+                    StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                    g.DrawString(
+                        L("Belum ada aktivitas di tanggal ini~\nKlik '+ Tambah' untuk buat pengingat!",
+                          "No activities on this date~\nClick '+ Add' to schedule a reminder!",
+                          "この日の予定はありません~\n「+ 追加」から登録できるよ！",
+                          "이 날짜에 일정이 없어요~\n'+ 추가'를 눌러 알림을 등록해보세요!"),
+                        ef, eb, new RectangleF(ax, listY, aw, Px(64)), cfmt);
+                }
+                return;
+            }
+
+            float itemH = Px(21);
+            float itemGap = Px(2.5f);
+            bool hasMore = dayList.Count > 3;
+            float rowW = hasMore ? (aw - Px(16)) : aw;
+
+            for (int r = 0; r < 3 && (calListScroll + r) < dayList.Count; r++)
+            {
+                CalendarActivity act = dayList[calListScroll + r];
+                float ry = listY + r * (itemH + itemGap);
+                RectangleF rowR = new RectangleF(ax, ry, rowW, itemH);
+                RectangleF chkR = new RectangleF(rowR.X + Px(2), ry + Px(2), Px(17), Px(17));
+                RectangleF delR = new RectangleF(rowR.Right - Px(19), ry + Px(2), Px(17), Px(17));
+                hitZones.Add(new HitZone("cal_toggle_" + act.Id, chkR));
+                hitZones.Add(new HitZone("cal_del_" + act.Id, delR));
+
+                using (GraphicsPath rp = BuildRoundRect(rowR, Px(7)))
+                using (SolidBrush rb = new SolidBrush(WithAlpha(Color.FromArgb(30, 255, 255, 255), alpha * 0.55f)))
+                {
+                    g.FillPath(rb, rp);
+                }
+
+                using (Font cf = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
+                using (SolidBrush cbTxt = new SolidBrush(WithAlpha(act.IsDone ? Color.FromArgb(118, 232, 168) : th.Accent, alpha)))
+                using (SolidBrush dbTxt = new SolidBrush(WithAlpha(hoveredZoneId == ("cal_del_" + act.Id) ? Color.FromArgb(255, 118, 144) : th.TextSecondary, alpha)))
+                {
+                    StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                    g.DrawString(act.IsDone ? "✓" : "○", cf, cbTxt, chkR, cfmt);
+                    g.DrawString("×", cf, dbTxt, delR, cfmt);
+                }
+
+                float textLeft = chkR.Right + Px(3);
+                if (!string.IsNullOrEmpty(act.TimeText))
+                {
+                    RectangleF timePill = new RectangleF(textLeft, ry + Px(3), Px(34), Px(15));
+                    using (GraphicsPath tp = BuildRoundRect(timePill, Px(5)))
+                    using (SolidBrush tpb = new SolidBrush(WithAlpha(th.AccentSoft, alpha)))
+                    using (Font tf = new Font("Segoe UI", 6.6f, FontStyle.Bold, GraphicsUnit.Point))
+                    using (SolidBrush ttb = new SolidBrush(WithAlpha(th.Accent, alpha)))
+                    {
+                        g.FillPath(tpb, tp);
+                        StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                        g.DrawString(act.TimeText, tf, ttb, timePill, cfmt);
+                    }
+                    textLeft = timePill.Right + Px(4);
+                }
+
+                RectangleF titleR = new RectangleF(textLeft, ry + Px(2), Math.Max(Px(30), delR.X - textLeft - Px(2)), Px(17));
+                using (Font tf = new Font("Segoe UI", 7.4f, act.IsDone ? FontStyle.Strikeout : FontStyle.Regular, GraphicsUnit.Point))
+                using (SolidBrush tb = new SolidBrush(WithAlpha(act.IsDone ? th.TextSecondary : th.TextPrimary, alpha)))
+                {
+                    StringFormat lfmt = new StringFormat { LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
+                    g.DrawString(act.Title, tf, tb, titleR, lfmt);
+                }
+            }
+
+            if (hasMore)
+            {
+                RectangleF upR = new RectangleF(actCard.Right - Px(20), listY, Px(14), Px(30));
+                RectangleF dnR = new RectangleF(actCard.Right - Px(20), listY + Px(34), Px(14), Px(30));
+                hitZones.Add(new HitZone("cal_scroll_up", upR));
+                hitZones.Add(new HitZone("cal_scroll_down", dnR));
+                using (Font sf = new Font("Segoe UI", 6.8f, FontStyle.Bold, GraphicsUnit.Point))
+                using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
+                {
+                    StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                    g.DrawString("▲", sf, sb, upR, cfmt);
+                    g.DrawString("▼", sf, sb, dnR, cfmt);
                 }
             }
         }
