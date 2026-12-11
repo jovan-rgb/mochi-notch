@@ -8641,7 +8641,13 @@ namespace MochiNotch
                     SaveCalendarActivities();
                     if (calendarActivities[i].IsDone)
                     {
-                        AddAffection(3);
+                        affectionPoints += 5;
+                        if (affectionPoints >= 100)
+                        {
+                            affectionPoints -= 100;
+                            affectionLevel = Math.Min(99, affectionLevel + 1);
+                        }
+                        SaveUserSettings();
                         SpawnSparkles(5);
                         SetSpeech(L("Yeay! Aktivitas selesai~ (^ω^) ♥", "Yay! Activity completed~ (^ω^) ♥", "やった！予定完了だよ~ (^ω^) ♥", "야호! 일정 완료했어요~ (^ω^) ♥"));
                     }
