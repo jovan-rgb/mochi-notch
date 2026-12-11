@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.1.0")]
+[assembly: AssemblyVersion("1.12.2.0")]
 
 namespace MochiNotch
 {
@@ -148,6 +148,11 @@ namespace MochiNotch
 
         [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
         public static extern bool DeleteObject(IntPtr hObject);
+
+        public const uint SRCCOPY = 0x00CC0020;
+
+        [DllImport("gdi32.dll", ExactSpelling = true)]
+        public static extern bool BitBlt(IntPtr hdcDest, int nXDest, int nYDest, int nWidth, int nHeight, IntPtr hdcSrc, int nXSrc, int nYSrc, uint dwRop);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool GetSystemTimes(
@@ -691,6 +696,16 @@ namespace MochiNotch
         private readonly int canvasH;
         private Bitmap surfaceBmp;
 
+        // Cached layered-window GDI resources (v1.12.2 perf): created once, reused every frame instead of
+        // allocating a DC + bitmap copy (GetHbitmap) per frame at 60 FPS.
+        private IntPtr layeredScreenDc = IntPtr.Zero;
+        private IntPtr layeredMemDc = IntPtr.Zero;
+        private IntPtr layeredHBitmap = IntPtr.Zero;
+        private IntPtr layeredOldBitmap = IntPtr.Zero;
+        private int layeredBitmapW = 0;
+        private int layeredBitmapH = 0;
+        private int idleRenderSkipCounter = 0;
+
         // Positioning
         private int screenIndex = 0;
         private int horizontalOffset = 0;
@@ -800,7 +815,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.1";
+        public const string AppVersionString = "1.12.2";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -3348,6 +3363,9 @@ namespace MochiNotch
                     particles.RemoveAt(i);
             }
 
+            // Bound particle RAM (v1.12.2 perf): hearts/sparkles self-expire, this is just a hard safety cap
+            if (particles.Count > 90) particles.RemoveRange(0, particles.Count - 90);
+
             // Sleepy 'zZz' particle every ~1.8s if very idle
             if (!effectiveBrowserHide && !isExpanded && !pomoRunning && idleSeconds > 45f && rng.NextDouble() < 0.014)
             {
@@ -3399,7 +3417,17 @@ namespace MochiNotch
                 SampleSystemStats();
             }
 
-            RenderLayeredNotch(clientMouse, effectiveBrowserHide);
+            // Adaptive rendering (v1.12.2 perf): full 60 FPS whenever anything visibly moves
+            // (expanded, hover, spring/pet motion, tab morph, hardware toast, particles, drag approach, live audio).
+            // When collapsed & idle/static, render only every 4th frame (~15 FPS) — blink/breathing still updates,
+            // but idle CPU drops ~75% because the expensive layered-window redraw is skipped on 3 of 4 ticks.
+            bool needsContinuousRender = isExpanded || isHovering || hwEventTimer > 0f || tabTransitionT < 1f
+                || particles.Count > 0 || happyTimer > 0f || snackAnimTimer > 0f || blinkProgress > 0f
+                || speechPop < 1f || autoExpandedByDragApproach || isDragOverShelf || IsAudioCurrentlyPlaying()
+                || Math.Abs(velW) > 0.02f || Math.Abs(velH) > 0.02f || Math.Abs(petSquashVel) > 0.001f;
+            idleRenderSkipCounter++;
+            if (needsContinuousRender || (idleRenderSkipCounter % 4) == 0)
+                RenderLayeredNotch(clientMouse, effectiveBrowserHide);
         }
 
         private void StartGpuMonitorThread()
@@ -4150,6 +4178,8 @@ namespace MochiNotch
                 g.DrawPath(ppen, pp);
             }
 
+            // One tab font per frame (v1.12.2 perf) instead of allocating 6 GDI fonts per rendered frame
+            using (Font tabFont = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point))
             for (int i = 0; i < 6; i++)
             {
                 RectangleF tr = new RectangleF(left + i * (tabW + tabGap), tabY, tabW, tabH);
@@ -4164,12 +4194,11 @@ namespace MochiNotch
 
                 using (GraphicsPath tp = BuildRoundRect(tr, Px(12)))
                 using (SolidBrush tb = new SolidBrush(WithAlpha(tabBg, alpha * (1f - cover * 0.85f))))
-                using (Font tf = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point))
                 using (SolidBrush txtB = new SolidBrush(WithAlpha(tabFg, alpha)))
                 {
                     g.FillPath(tb, tp);
                     StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
-                    g.DrawString(tabTitles[i], tf, txtB, tr, cfmt);
+                    g.DrawString(tabTitles[i], tabFont, txtB, tr, cfmt);
                 }
             }
 
@@ -5733,15 +5762,31 @@ namespace MochiNotch
         {
             if (!IsHandleCreated || IsDisposed) return;
 
-            IntPtr screenDc = NativeMethods.GetDC(IntPtr.Zero);
-            IntPtr memDc = NativeMethods.CreateCompatibleDC(screenDc);
-            IntPtr hBitmap = IntPtr.Zero;
-            IntPtr oldBitmap = IntPtr.Zero;
-
             try
             {
-                hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
-                oldBitmap = NativeMethods.SelectObject(memDc, hBitmap);
+                // Create the compatible DC + DIBSection bitmap ONCE and reuse it every frame
+                // (previously GetDC/CreateCompatibleDC/GetHbitmap/DeleteObject ran at 60 FPS).
+                if (layeredMemDc == IntPtr.Zero || layeredBitmapW != bmp.Width || layeredBitmapH != bmp.Height)
+                {
+                    ReleaseLayeredGdiCache();
+                    layeredScreenDc = NativeMethods.GetDC(IntPtr.Zero);
+                    layeredMemDc = NativeMethods.CreateCompatibleDC(layeredScreenDc);
+                    layeredHBitmap = bmp.GetHbitmap(Color.FromArgb(0));
+                    layeredOldBitmap = NativeMethods.SelectObject(layeredMemDc, layeredHBitmap);
+                    layeredBitmapW = bmp.Width;
+                    layeredBitmapH = bmp.Height;
+                }
+
+                // Copy the freshly drawn surface pixels into the cached bitmap (single fast BitBlt)
+                IntPtr bmpDc = bmp.GetHdc();
+                try
+                {
+                    NativeMethods.BitBlt(layeredMemDc, 0, 0, bmp.Width, bmp.Height, bmpDc, 0, 0, NativeMethods.SRCCOPY);
+                }
+                finally
+                {
+                    bmp.ReleaseHdc(bmpDc);
+                }
 
                 NativeMethods.SIZE size = new NativeMethods.SIZE(bmp.Width, bmp.Height);
                 NativeMethods.POINT ptSrc = new NativeMethods.POINT(0, 0);
@@ -5755,20 +5800,27 @@ namespace MochiNotch
                 };
 
                 NativeMethods.UpdateLayeredWindow(
-                    Handle, screenDc, ref ptDst, ref size,
-                    memDc, ref ptSrc, 0, ref blend, NativeMethods.ULW_ALPHA);
+                    Handle, layeredScreenDc, ref ptDst, ref size,
+                    layeredMemDc, ref ptSrc, 0, ref blend, NativeMethods.ULW_ALPHA);
             }
-            finally
+            catch
             {
-                if (oldBitmap != IntPtr.Zero)
-                    NativeMethods.SelectObject(memDc, oldBitmap);
-                if (hBitmap != IntPtr.Zero)
-                    NativeMethods.DeleteObject(hBitmap);
-                if (memDc != IntPtr.Zero)
-                    NativeMethods.DeleteDC(memDc);
-                if (screenDc != IntPtr.Zero)
-                    NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
+                ReleaseLayeredGdiCache(); // next frame recreates the cache cleanly
             }
+        }
+
+        private void ReleaseLayeredGdiCache()
+        {
+            try { if (layeredMemDc != IntPtr.Zero && layeredOldBitmap != IntPtr.Zero) NativeMethods.SelectObject(layeredMemDc, layeredOldBitmap); } catch { }
+            try { if (layeredHBitmap != IntPtr.Zero) NativeMethods.DeleteObject(layeredHBitmap); } catch { }
+            try { if (layeredMemDc != IntPtr.Zero) NativeMethods.DeleteDC(layeredMemDc); } catch { }
+            try { if (layeredScreenDc != IntPtr.Zero) NativeMethods.ReleaseDC(IntPtr.Zero, layeredScreenDc); } catch { }
+            layeredScreenDc = IntPtr.Zero;
+            layeredMemDc = IntPtr.Zero;
+            layeredHBitmap = IntPtr.Zero;
+            layeredOldBitmap = IntPtr.Zero;
+            layeredBitmapW = 0;
+            layeredBitmapH = 0;
         }
 
         private void StartBrowserTabScanner()
@@ -5865,7 +5917,7 @@ namespace MochiNotch
                     // Ignore transient Win32 / UIA errors when windows close mid-enumeration
                 }
 
-                Thread.Sleep(420);
+                Thread.Sleep(550); // v1.12.2 perf: browser-tab scan 420ms -> 550ms (auto-hide reaction still sub-second)
             }
         }
 
@@ -6244,8 +6296,8 @@ namespace MochiNotch
                 {
                     return null;
                 }
-                Thread.Sleep(15);
-                waited += 15;
+                Thread.Sleep(25);
+                waited += 25;
             }
             return null;
         }
@@ -6894,8 +6946,18 @@ namespace MochiNotch
                 CachedLyricsData fetched = FetchBestLyricsMultiSource(rawTitle, rawArtist, durationSec);
                 lock (lyricsLock)
                 {
-                    if (lyricsCache.Count > 40)
-                        lyricsCache.Clear();
+                    // Bound lyrics RAM (v1.12.2 perf): keep at most 24 tracks, evict one entry at a time
+                    // instead of the old ">40 then clear everything" spike.
+                    if (!lyricsCache.ContainsKey(key))
+                    {
+                        while (lyricsCache.Count >= 24)
+                        {
+                            string victim = null;
+                            foreach (string k in lyricsCache.Keys) { victim = k; break; }
+                            if (victim == null) break;
+                            lyricsCache.Remove(victim);
+                        }
+                    }
                     lyricsCache[key] = fetched;
 
                     if (myGen == lyricsRequestGen && string.Equals(lyricsCurrentKey, key, StringComparison.OrdinalIgnoreCase))
@@ -9932,6 +9994,7 @@ namespace MochiNotch
                     trayIcon.Dispose();
                 }
                 if (contextMenu != null) contextMenu.Dispose();
+                ReleaseLayeredGdiCache();
                 if (surfaceBmp != null) surfaceBmp.Dispose();
                 for (int i = 0; i < droppedFiles.Count; i++)
                     droppedFiles[i].Dispose();

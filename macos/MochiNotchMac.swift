@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.12.1"
+let AppVersionString = "1.12.2"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -293,6 +293,7 @@ final class MochiNotchController: NSObject {
     var tabPillW: CGFloat = 0
     var tabPillVelW: CGFloat = 0
     let tabTransitionDurationSec: CGFloat = 0.34
+    var idleRenderSkipCounter: Int = 0 // v1.12.2 perf: adaptive rendering throttle while collapsed/idle
 
     // Pet states
     var animTime: CGFloat = 0
@@ -1251,6 +1252,9 @@ final class MochiNotchController: NSObject {
             }
         }
 
+        // Bound particle RAM (v1.12.2 perf): hearts/sparkles self-expire, this is just a hard safety cap
+        if particles.count > 90 { particles.removeFirst(particles.count - 90) }
+
         if !isExpanded && !pomoRunning && idleSeconds > 45 && Double.random(in: 0...1) < 0.014 {
             let petX = canvasW * 0.5 - curW * 0.5 + 36
             particles.append(FloatingParticle(
@@ -1288,7 +1292,18 @@ final class MochiNotchController: NSObject {
             sampleSystemStats()
         }
 
-        canvasView.needsDisplay = true
+        // Adaptive rendering (v1.12.2 perf): full 60 FPS whenever anything visibly moves
+        // (expanded, hover, spring/pet motion, tab morph, hardware toast, particles, drag approach, live audio).
+        // When collapsed & idle/static, redraw only every 4th frame (~15 FPS) — blink/breathing still updates,
+        // but idle CPU drops ~75% because the full CoreGraphics redraw is skipped on 3 of 4 ticks.
+        let needsContinuousRender = isExpanded || isHovering || hwEventTimer > 0 || tabTransitionT < 1
+            || !particles.isEmpty || happyTimer > 0 || snackAnimTimer > 0 || blinkProgress > 0
+            || autoExpandedByDragApproach || isDragOverShelf || playingNow
+            || abs(velW) > 0.02 || abs(velH) > 0.02 || abs(petSquashVel) > 0.001
+        idleRenderSkipCounter += 1
+        if needsContinuousRender || idleRenderSkipCounter % 4 == 0 {
+            canvasView.needsDisplay = true
+        }
     }
 
     private func updateHoveredZone(at pt: CGPoint) {
@@ -2348,7 +2363,13 @@ final class MochiNotchController: NSObject {
             let fetched = Self.fetchBestLyricsMultiSource(rawTitle: rawTitle, rawArtist: rawArtist, durationSec: durationSec)
             guard let self = self else { return }
             self.lyricsLock.lock()
-            if self.lyricsCache.count > 40 { self.lyricsCache.removeAll() }
+            // Bound lyrics RAM (v1.12.2 perf): keep at most 24 tracks, evict one entry at a time
+            // instead of the old ">40 then removeAll" spike.
+            if self.lyricsCache[key] == nil {
+                while self.lyricsCache.count >= 24, let victim = self.lyricsCache.keys.first {
+                    self.lyricsCache.removeValue(forKey: victim)
+                }
+            }
             self.lyricsCache[key] = fetched
             if self.lyricsRequestGen == myGen && self.lyricsCurrentKey == key {
                 self.applyCachedLyricsLocked(fetched)
@@ -3189,6 +3210,8 @@ final class MochiNotchController: NSObject {
         pillRect = CGRect(x: pillRect.minX - pillStretch * 0.5, y: 84, width: pillRect.width + pillStretch, height: 26)
         fillRoundRect(ctx, pillRect, radius: 12, fill: th.accent.withFactor(alpha * 0.94), stroke: th.accent.withFactor(alpha * 0.35))
 
+        // One tab font per frame (v1.12.2 perf) instead of allocating 6 fonts per rendered frame
+        let tabFont = NSFont.systemFont(ofSize: 9.4, weight: .bold)
         for i in 0..<6 {
             let tr = CGRect(x: left + CGFloat(i) * (tabW + tabGap), y: 84, width: tabW, height: 26)
             let tid = "tab_\(i)"
@@ -3198,7 +3221,7 @@ final class MochiNotchController: NSObject {
             let tabBg = (hoveredZoneId == tid && cover < 0.5) ? th.cardHover : th.cardBg
             let tabFg = th.textPrimary.blendedToward(rgba(24, 16, 28), fraction: cover)
             fillRoundRect(ctx, tr, radius: 12, fill: tabBg.withFactor(alpha * (1 - cover * 0.85)))
-            drawText(tabTitles[i], in: tr, font: NSFont.systemFont(ofSize: 9.4, weight: .bold), color: tabFg.withFactor(alpha), align: .center)
+            drawText(tabTitles[i], in: tr, font: tabFont, color: tabFg.withFactor(alpha), align: .center)
         }
 
         // Dynamic Island morph: outgoing slides/fades/scales out, incoming springs in
@@ -4435,7 +4458,7 @@ final class MochiNotchController: NSObject {
                     prevBtDevices = curBtDevices
                 }
 
-                Thread.sleep(forTimeInterval: 1.2)
+                Thread.sleep(forTimeInterval: 1.8) // v1.12.2 perf: connectivity poll 1.2s -> 1.8s (toasts still appear within ~2s)
             }
         }
     }
