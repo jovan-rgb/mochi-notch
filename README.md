@@ -20,9 +20,9 @@ Widget **Notch / Dynamic Island** bergaya imut (Kawaii) untuk **Windows 10 / 11*
 
 ## ✨ Fitur Utama
 - **Animasi Pegas Halus (60 FPS)** & transparansi per-piksel (`UpdateLayeredWindow` / `CoreGraphics`) — area di luar notch 100% tembus klik!
-- **🌀 Transisi Tab ala Dynamic Island Asli (v1.12.0)**:
-  - Pindah tab (Musik, Lirik, File, Fokus, Agenda, Sistem) kini mulus seperti notch macOS asli: **pill indikator meluncur** dengan pegas (*overshoot* ~17%, *liquid stretch* mengikuti kecepatan), konten lama **meluncur keluar + memudar + menyusut**, konten baru **masuk dari arah yang sama sambil naik & membesar** (*crossfade* 0.34s dengan *easeOutCubic* + *smoothstep*).
-  - Notch ikut **bernapas elastis** (*elastic pop*) sesaat setiap berganti tab, dan berlaku di **semua jalur perpindahan** (klik tab bar, *goto lyrics*, Pomodoro selesai, drop file, pengingat kalender) — di Windows & macOS.
+- **🌀 Transisi Tab ala Dynamic Island Asli (v1.12.0, diperhalus di v1.12.1)**:
+  - Pindah tab (Musik, Lirik, File, Fokus, Agenda, Sistem) kini mulus seperti notch macOS asli: **pill indikator meluncur lembut tanpa mantul** (*exponential damping* — berhenti tepat di tab tujuan, *liquid stretch* halus mengikuti kecepatan), konten lama **meluncur keluar + memudar + menyusut**, konten baru **masuk dari arah yang sama sambil naik & membesar** (*crossfade* 0.34s dengan *easeOutCubic* + *smoothstep*).
+  - Berlaku di **semua jalur perpindahan** (klik tab bar, *goto lyrics*, Pomodoro selesai, drop file, pengingat kalender) — di Windows & macOS.
 - **🚀 Auto-Run Otomatis Saat Windows / macOS Menyala**:
   - Otomatis mendaftarkan diri di **Windows Startup (`HKCU\...\Run`)** maupun **macOS Login (`~/Library/LaunchAgents`)** sejak pertama kali dijalankan (bahkan untuk versi portable `MochiNotch.exe` maupun setelah drag `MochiNotch.app` ke `Applications`), serta dapat dinyalakan/dimatikan dalam 1 klik lewat menu **Klik Kanan / Menu Bar**.
 - **⚡📶🎧 Animasi Dynamic Island Status Hardware (*Charging, Wi-Fi & Bluetooth*)**:

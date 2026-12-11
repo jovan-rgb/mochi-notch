@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.0.0")]
+[assembly: AssemblyVersion("1.12.1.0")]
 
 namespace MochiNotch
 {
@@ -750,18 +750,16 @@ namespace MochiNotch
         private const int TabSystem = 5;
         private int activeTab = TabMusic;
 
-        // Dynamic Island-style tab transition (v1.12.0): sliding pill indicator spring,
-        // outgoing/incoming content crossfade + directional slide morph, elastic notch "pop"
+        // Dynamic Island-style tab transition (v1.12.1): sliding pill indicator,
+        // outgoing/incoming content crossfade + directional slide morph (smooth glide, NO bounce/overshoot since v1.12.1)
         private int displayedTab = TabMusic;
         private int outgoingTab = -1;
         private float tabTransitionT = 1f; // 0..1 progress of the incoming tab morph (1 = idle)
         private float tabTransitionDir = 1f; // +1 moving right (next tabs), -1 moving left
-        private float tabPillX = -1f; // animated pill indicator X (spring-chases the selected tab)
-        private float tabPillVelX = 0f;
+        private float tabPillX = -1f; // animated pill indicator X (exponentially glides to the selected tab, no overshoot)
+        private float tabPillVelX = 0f; // per-frame pill movement (drives the subtle liquid stretch in draw)
         private float tabPillW = 0f;
         private float tabPillVelW = 0f;
-        private float tabPop = 0f; // elastic size impulse applied to expanded target size on tab change
-        private float tabPopVel = 0f;
         private const float TabTransitionDurationSec = 0.34f;
 
         // Calendar & Daily Activity + Date Notification
@@ -802,7 +800,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.0";
+        public const string AppVersionString = "1.12.1";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -3209,16 +3207,12 @@ namespace MochiNotch
                 tabTransitionDir = (activeTab > displayedTab) ? 1f : -1f;
                 displayedTab = activeTab;
                 tabTransitionT = 0f;
-                tabPopVel += 1.35f; // tiny elastic impulse -> notch breathes while content morphs
             }
             if (tabTransitionT < 1f)
             {
                 tabTransitionT = Math.Min(1f, tabTransitionT + dt / TabTransitionDurationSec);
                 if (tabTransitionT >= 1f) outgoingTab = -1;
             }
-            tabPopVel = (tabPopVel + (0f - tabPop) * 0.16f) * 0.74f;
-            tabPop += tabPopVel;
-            if (Math.Abs(tabPop) < 0.001f && Math.Abs(tabPopVel) < 0.001f) { tabPop = 0f; tabPopVel = 0f; }
 
             // Hold Ctrl while hovering collapsed notch -> tuck up to 5px so top screen tabs underneath can be clicked!
             bool ctrlDodge = !effectiveBrowserHide && !isExpanded && insideBounds && ((ModifierKeys & Keys.Control) == Keys.Control);
@@ -3238,9 +3232,8 @@ namespace MochiNotch
             }
             else if (isExpanded)
             {
-                // Elastic "pop" while tabs morph (peak only ~+17px wide / +5px tall, settles in ~0.4s)
-                targetW = Px(456) + Px(tabPop * 9f);
-                targetH = Px(232) + Px(tabPop * 2.6f);
+                targetW = Px(456);
+                targetH = Px(232);
             }
             else if (hwEventTimer > 0f)
             {
@@ -3273,7 +3266,7 @@ namespace MochiNotch
 
             expandBlend = Math.Max(0f, Math.Min(1f, (curH - Px(56)) / Px(155)));
 
-            // Sliding tab-pill indicator spring (overshoot ~17%, settles ~0.35s — like iOS / Dynamic Island segmented morph)
+            // Sliding tab-pill indicator: exponential glide toward the selected tab (monotonic approach, settles ~0.3s, NO bounce/overshoot)
             {
                 float pLeft = canvasW * 0.5f - curW * 0.5f + Px(16);
                 float pGap = Px(3.5f);
@@ -3288,9 +3281,9 @@ namespace MochiNotch
                 }
                 else
                 {
-                    tabPillVelX = (tabPillVelX + (goalX - tabPillX) * 0.18f) * 0.68f;
+                    tabPillVelX = (goalX - tabPillX) * 0.22f;
                     tabPillX += tabPillVelX;
-                    tabPillVelW = (tabPillVelW + (pTabW - tabPillW) * 0.18f) * 0.68f;
+                    tabPillVelW = (pTabW - tabPillW) * 0.22f;
                     tabPillW += tabPillVelW;
                 }
             }
@@ -4143,7 +4136,7 @@ namespace MochiNotch
             float tabGap = Px(3.5f);
             float tabW = (innerW - tabGap * 5f) / 6f;
 
-            // Sliding selection pill (spring-chases the active tab; stretches slightly with velocity like liquid Dynamic Island)
+            // Sliding selection pill (glides smoothly to the active tab, no bounce; stretches slightly with velocity like liquid)
             RectangleF pillRect = (tabPillX >= 0f && tabPillW > 1f)
                 ? new RectangleF(tabPillX, tabY, Math.Max(Px(10), tabPillW), tabH)
                 : new RectangleF(left + activeTab * (tabW + tabGap), tabY, tabW, tabH);

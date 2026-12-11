@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.12.0"
+let AppVersionString = "1.12.1"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -282,18 +282,16 @@ final class MochiNotchController: NSObject {
     var langIndex: Int = 0   // 0: ID, 1: EN, 2: JA, 3: KO
     var activeTab: NotchTab = .music
 
-    // Dynamic Island-style tab transition (v1.12.0): sliding pill indicator spring,
-    // outgoing/incoming content crossfade + directional slide morph, elastic notch "pop"
+    // Dynamic Island-style tab transition (v1.12.1): sliding pill indicator,
+    // outgoing/incoming content crossfade + directional slide morph (smooth glide, NO bounce/overshoot since v1.12.1)
     var displayedTab: NotchTab = .music
     var outgoingTab: NotchTab? = nil
     var tabTransitionT: CGFloat = 1 // 0..1 progress of the incoming tab morph (1 = idle)
     var tabTransitionDir: CGFloat = 1 // +1 moving right (next tabs), -1 moving left
-    var tabPillX: CGFloat = -1 // animated pill indicator X (spring-chases the selected tab)
-    var tabPillVelX: CGFloat = 0
+    var tabPillX: CGFloat = -1 // animated pill indicator X (exponentially glides to the selected tab, no overshoot)
+    var tabPillVelX: CGFloat = 0 // per-frame pill movement (drives the subtle liquid stretch in draw)
     var tabPillW: CGFloat = 0
     var tabPillVelW: CGFloat = 0
-    var tabPop: CGFloat = 0 // elastic size impulse applied to expanded target size on tab change
-    var tabPopVel: CGFloat = 0
     let tabTransitionDurationSec: CGFloat = 0.34
 
     // Pet states
@@ -1158,24 +1156,19 @@ final class MochiNotchController: NSObject {
             tabTransitionDir = (activeTab.rawValue > displayedTab.rawValue) ? 1 : -1
             displayedTab = activeTab
             tabTransitionT = 0
-            tabPopVel += 1.35 // tiny elastic impulse -> notch breathes while content morphs
         }
         if tabTransitionT < 1 {
             tabTransitionT = min(1, tabTransitionT + dt / tabTransitionDurationSec)
             if tabTransitionT >= 1 { outgoingTab = nil }
         }
-        tabPopVel = (tabPopVel + (0 - tabPop) * 0.16) * 0.74
-        tabPop += tabPopVel
-        if abs(tabPop) < 0.001 && abs(tabPopVel) < 0.001 { tabPop = 0; tabPopVel = 0 }
 
         // Compute target notch dimensions (MacBook physical notch aware!)
         let minNotchW = max(236, hardwareNotchWidth + 68)
         let targetW: CGFloat
         let targetH: CGFloat
         if isExpanded {
-            // Elastic "pop" while tabs morph (peak only ~+17px wide / +5px tall, settles in ~0.4s)
-            targetW = 456 + tabPop * 9
-            targetH = 232 + tabPop * 2.6
+            targetW = 456
+            targetH = 232
         } else if hwEventTimer > 0 {
             targetW = max(384, minNotchW + 124)
             targetH = 55
@@ -1202,7 +1195,7 @@ final class MochiNotchController: NSObject {
 
         expandBlend = max(0, min(1, (curH - 56) / 155))
 
-        // Sliding tab-pill indicator spring (overshoot ~17%, settles ~0.35s — like iOS / Dynamic Island segmented morph)
+        // Sliding tab-pill indicator: exponential glide toward the selected tab (monotonic approach, settles ~0.3s, NO bounce/overshoot)
         do {
             let pLeft = canvasW * 0.5 - curW * 0.5 + 16
             let pGap: CGFloat = 3.5
@@ -1214,9 +1207,9 @@ final class MochiNotchController: NSObject {
                 tabPillVelX = 0
                 tabPillVelW = 0
             } else {
-                tabPillVelX = (tabPillVelX + (goalX - tabPillX) * 0.18) * 0.68
+                tabPillVelX = (goalX - tabPillX) * 0.22
                 tabPillX += tabPillVelX
-                tabPillVelW = (tabPillVelW + (pTabW - tabPillW) * 0.18) * 0.68
+                tabPillVelW = (pTabW - tabPillW) * 0.22
                 tabPillW += tabPillVelW
             }
         }
@@ -3185,7 +3178,7 @@ final class MochiNotchController: NSObject {
         let tabGap: CGFloat = 3.5
         let tabW = (innerW - tabGap * 5) / 6.0
 
-        // Sliding selection pill (spring-chases the active tab; stretches slightly with velocity like liquid Dynamic Island)
+        // Sliding selection pill (glides smoothly to the active tab, no bounce; stretches slightly with velocity like liquid)
         var pillRect: CGRect
         if tabPillX >= 0 && tabPillW > 1 {
             pillRect = CGRect(x: tabPillX, y: 84, width: max(10, tabPillW), height: 26)
