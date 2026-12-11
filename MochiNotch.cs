@@ -5778,14 +5778,17 @@ namespace MochiNotch
                 }
 
                 // Copy the freshly drawn surface pixels into the cached bitmap (single fast BitBlt)
-                IntPtr bmpDc = bmp.GetHdc();
-                try
+                using (Graphics bg = Graphics.FromImage(bmp))
                 {
-                    NativeMethods.BitBlt(layeredMemDc, 0, 0, bmp.Width, bmp.Height, bmpDc, 0, 0, NativeMethods.SRCCOPY);
-                }
-                finally
-                {
-                    bmp.ReleaseHdc(bmpDc);
+                    IntPtr bmpDc = bg.GetHdc();
+                    try
+                    {
+                        NativeMethods.BitBlt(layeredMemDc, 0, 0, bmp.Width, bmp.Height, bmpDc, 0, 0, NativeMethods.SRCCOPY);
+                    }
+                    finally
+                    {
+                        bg.ReleaseHdc(bmpDc);
+                    }
                 }
 
                 NativeMethods.SIZE size = new NativeMethods.SIZE(bmp.Width, bmp.Height);
