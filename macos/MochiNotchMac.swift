@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.12.6"
+let AppVersionString = "1.12.7"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -3168,6 +3168,13 @@ final class MochiNotchController: NSObject {
         let ns = measureText(petName, font: fontPetName)
         drawText(petName, in: CGRect(x: infoLeft, y: 11, width: ns.width + 6, height: 20), font: fontPetName, color: th.textPrimary.withFactor(alpha))
         drawText("♥ Lv.\(affectionLevel)", in: CGRect(x: infoLeft + ns.width + 6, y: 12, width: 70, height: 18), font: fontPetLevel, color: th.accent.withFactor(alpha))
+
+        // Live wall clock with seconds in the expanded header (v1.12.7)
+        let lvlText = "♥ Lv.\(affectionLevel)"
+        let lvlW = measureText(lvlText, font: fontPetLevel).width
+        let clockFmt = DateFormatter()
+        clockFmt.dateFormat = "HH:mm:ss"
+        drawText(clockFmt.string(from: Date()), in: CGRect(x: infoLeft + ns.width + 16 + lvlW, y: 12, width: 80, height: 18), font: fontPetLevel, color: th.textSecondary.withFactor(alpha))
 
         let bubbleRect = CGRect(x: infoLeft, y: 39, width: max(100, right - infoLeft), height: 37)
         hitZones.append(HitZone(id: "speech", rect: bubbleRect))

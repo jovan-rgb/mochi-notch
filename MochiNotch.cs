@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.6.0")]
+[assembly: AssemblyVersion("1.12.7.0")]
 
 namespace MochiNotch
 {
@@ -812,7 +812,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.6";
+        public const string AppVersionString = "1.12.7";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -4117,11 +4117,16 @@ namespace MochiNotch
             float infoLeft = petBox.Right + Px(10);
             using (SolidBrush nb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             using (SolidBrush ab = new SolidBrush(WithAlpha(th.Accent, alpha)))
+            using (SolidBrush cb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
             {
                 g.DrawString(petDisplayName, fontPetName, nb, infoLeft, Px(12));
                 SizeF ns = g.MeasureString(petDisplayName, fontPetName);
                 string lvlStr = "♥ Lv." + affectionLevel;
-                g.DrawString(lvlStr, fontPetLevel, ab, infoLeft + ns.Width + Px(4), Px(14));
+                float lvlX = infoLeft + ns.Width + Px(4);
+                g.DrawString(lvlStr, fontPetLevel, ab, lvlX, Px(14));
+                // Live wall clock with seconds in the expanded header (v1.12.7)
+                SizeF ls = g.MeasureString(lvlStr, fontPetLevel);
+                g.DrawString(DateTime.Now.ToString("HH:mm:ss"), fontPetLevel, cb, lvlX + ls.Width + Px(10), Px(14));
             }
 
             // Cute Speech Bubble (or Live Hardware Event Banner when a Charging / Wi-Fi / Bluetooth event fires while expanded!)
