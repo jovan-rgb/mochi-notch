@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.12.0")]
+[assembly: AssemblyVersion("1.12.13.0")]
 
 namespace MochiNotch
 {
@@ -857,7 +857,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.12";
+        public const string AppVersionString = "1.12.13";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -882,6 +882,7 @@ namespace MochiNotch
         private volatile int weatherRainProbNext3h = -1;
         private volatile bool weatherIsDay = true;
         private volatile string weatherCity = "";
+        private volatile string weatherRegion = ""; // prefecture/state/province from IP geolocation (v1.12.13)
         private volatile string weatherCountry = "";
         private volatile string pendingWeatherAlertDetail = null;
         private double weatherLat = 0.0;
@@ -5300,7 +5301,7 @@ namespace MochiNotch
             if (weatherReady)
             {
                 string weatherTxt = GetWeatherSymbolText() + " " + Math.Round(weatherTempC).ToString("0") + "°"
-                    + (!string.IsNullOrEmpty(weatherCity) ? " • " + weatherCity : "")
+                    + (!string.IsNullOrEmpty(GetWeatherLocationText()) ? " • " + GetWeatherLocationText() : "")
                     + " • " + GetWeatherConditionText();
                 using (Font wf = UiFont(7.8f, FontStyle.Bold))
                 using (SolidBrush wb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
@@ -10108,6 +10109,7 @@ namespace MochiNotch
                         weatherLon = lon;
                         weatherHasLocation = true;
                         weatherCity = WxJsonString(json, "city");
+                        weatherRegion = WxJsonString(json, "region");
                         weatherCountry = WxJsonString(json, "country");
                         return;
                     }
@@ -10132,6 +10134,7 @@ namespace MochiNotch
                         weatherLon = lon;
                         weatherHasLocation = true;
                         weatherCity = WxJsonString(json2, "city");
+                        weatherRegion = WxJsonString(json2, "region_name");
                         weatherCountry = WxJsonString(json2, "country_name");
                     }
                 }
@@ -10214,7 +10217,7 @@ namespace MochiNotch
         {
             if (!weatherReady) return;
             string today = DateTime.Now.ToString("yyyy-MM-dd");
-            string citySuffix = !string.IsNullOrEmpty(weatherCity) ? (" • " + weatherCity) : "";
+            string citySuffix = !string.IsNullOrEmpty(GetWeatherLocationText()) ? (" • " + GetWeatherLocationText()) : "";
 
             bool rainingNow = IsRainWeatherCode(weatherCode);
             bool rainComing = rainingNow || rainSoonCode || weatherRainProbNext3h >= 60;
@@ -10263,6 +10266,19 @@ namespace MochiNotch
             if (c == 71 || c == 73 || c == 75 || c == 77 || c == 85 || c == 86) return L("Salju", "Snow", "雪", "눈");
             if (c == 95 || c == 96 || c == 99) return L("Badai Petir", "Thunderstorm", "雷雨", "천둥번개");
             return L("Berawan", "Cloudy", "曇り", "흐림");
+        }
+
+        // Location label (v1.12.13): "Region • City" (e.g. prefecture • city in Japan) when they
+        // differ, otherwise just the city (or the region alone). Used by the System tab segment
+        // and by weather alert messages.
+        private string GetWeatherLocationText()
+        {
+            string region = weatherRegion ?? "";
+            string city = weatherCity ?? "";
+            if (string.IsNullOrEmpty(city)) return region;
+            if (!string.IsNullOrEmpty(region) && !string.Equals(region, city, StringComparison.OrdinalIgnoreCase))
+                return region + " • " + city;
+            return city;
         }
 
         private string GetWeatherSymbolText()

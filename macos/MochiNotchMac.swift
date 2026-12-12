@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.12.12"
+let AppVersionString = "1.12.13"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -438,6 +438,7 @@ final class MochiNotchController: NSObject {
     var weatherRainProbNext3h: Int = -1
     var weatherIsDay: Bool = true
     var weatherCity: String = ""
+    var weatherRegion: String = "" // prefecture/state/province from IP geolocation (v1.12.13)
     var weatherCountry: String = ""
     var pendingWeatherAlertDetail: String? = nil
     var weatherLat: Double = 0
@@ -2805,6 +2806,7 @@ final class MochiNotchController: NSObject {
             weatherLon = lon
             weatherHasLocation = true
             weatherCity = (j["city"] as? String) ?? ""
+            weatherRegion = (j["region"] as? String) ?? ""
             weatherCountry = (j["country"] as? String) ?? ""
             return
         }
@@ -2815,6 +2817,7 @@ final class MochiNotchController: NSObject {
             weatherLon = lon
             weatherHasLocation = true
             weatherCity = (j["city"] as? String) ?? ""
+            weatherRegion = (j["region_name"] as? String) ?? ""
             weatherCountry = (j["country_name"] as? String) ?? ""
         }
     }
@@ -2865,7 +2868,8 @@ final class MochiNotchController: NSObject {
     private func evaluateWeatherAlerts(rainSoonCode: Bool) {
         guard weatherReady else { return }
         let today = isoDateString(Date())
-        let citySuffix = weatherCity.isEmpty ? "" : " • \(weatherCity)"
+        let locText = weatherLocationText()
+        let citySuffix = locText.isEmpty ? "" : " • \(locText)"
 
         let rainingNow = isRainWeatherCode(weatherCode)
         let rainComing = rainingNow || rainSoonCode || weatherRainProbNext3h >= 60
@@ -2909,6 +2913,16 @@ final class MochiNotchController: NSObject {
         if c == 71 || c == 73 || c == 75 || c == 77 || c == 85 || c == 86 { return L("Salju", "Snow", "雪", "눈") }
         if c == 95 || c == 96 || c == 99 { return L("Badai Petir", "Thunderstorm", "雷雨", "천둥번개") }
         return L("Berawan", "Cloudy", "曇り", "흐림")
+    }
+
+    // Location label (v1.12.13): "Region • City" (e.g. prefecture • city in Japan) when they
+    // differ, otherwise just the city (or the region alone).
+    private func weatherLocationText() -> String {
+        if weatherCity.isEmpty { return weatherRegion }
+        if !weatherRegion.isEmpty && weatherRegion.caseInsensitiveCompare(weatherCity) != .orderedSame {
+            return "\(weatherRegion) • \(weatherCity)"
+        }
+        return weatherCity
     }
 
     private func weatherSymbolText() -> String {
@@ -3822,7 +3836,7 @@ final class MochiNotchController: NSObject {
 
         var verX = otaBar.minX + 10
         if weatherReady {
-            let weatherTxt = "\(weatherSymbolText()) \(Int(weatherTempC.rounded()))°" + (weatherCity.isEmpty ? "" : " • \(weatherCity)") + " • \(weatherConditionText())"
+            let weatherTxt = "\(weatherSymbolText()) \(Int(weatherTempC.rounded()))°" + (weatherLocationText().isEmpty ? "" : " • \(weatherLocationText())") + " • \(weatherConditionText())"
             let ww = measureText(weatherTxt, font: fontPetLevel).width
             let maxW = max(60, btnR.minX - verX - 30)
             drawText(weatherTxt, in: CGRect(x: verX, y: otaBar.minY, width: maxW, height: otaBar.height), font: fontPetLevel, color: th.textPrimary.withFactor(alpha))
