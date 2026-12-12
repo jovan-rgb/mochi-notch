@@ -699,6 +699,10 @@ namespace MochiNotch
         private Font fontSpeech;
         private Font fontTabBar;
 
+        // Notch silhouette shape (unreleased test build): 0 = bezel notch (attached to top edge),
+        // 1 = floating capsule (Dynamic Island pill). Windows default capsule; saved choice overrides.
+        private int notchShape = 1;
+
         // Positioning
         private int screenIndex = 0;
         private int horizontalOffset = 0;
@@ -1323,6 +1327,10 @@ namespace MochiNotch
                         object autoStartVal = key.GetValue("AutoStartEnabled");
                         if (autoStartVal != null)
                             autoRunAtStartup = (Convert.ToInt32(autoStartVal) != 0);
+
+                        object shapeVal = key.GetValue("NotchShape");
+                        if (shapeVal != null)
+                            notchShape = Math.Max(0, Math.Min(1, Convert.ToInt32(shapeVal)));
                         return;
                     }
                 }
@@ -1367,6 +1375,7 @@ namespace MochiNotch
                         key.SetValue("AffectionLevel", affectionLevel, RegistryValueKind.DWord);
                         key.SetValue("AffectionPoints", affectionPoints, RegistryValueKind.DWord);
                         key.SetValue("AutoStartEnabled", autoRunAtStartup ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("NotchShape", notchShape, RegistryValueKind.DWord);
                     }
                 }
             }
@@ -1561,6 +1570,35 @@ namespace MochiNotch
                 themeMenu.DropDownItems.Add(sub);
             }
             menu.Items.Add(themeMenu);
+
+            ToolStripMenuItem shapeMenu = new ToolStripMenuItem(L(
+                "⬭ Bentuk Notch / Capsule",
+                "⬭ Notch / Capsule Shape",
+                "⬭ ノッチ / カプセル形状",
+                "⬭ 노치 / 캡슐 모양"));
+            string[] shapeLabels = new string[]
+            {
+                L("Notch (Menempel di Bezel)", "Notch (Attached to Bezel)", "ノッチ（ベゼルに接続）", "노치 (베젤에 붙음)"),
+                L("Capsule (Dynamic Island Melayang)", "Capsule (Floating Dynamic Island)", "カプセル（浮遊するダイナミックアイランド）", "캡슐 (떠다니는 다이내믹 아일랜드)")
+            };
+            for (int i = 0; i < 2; i++)
+            {
+                int idx = i;
+                ToolStripMenuItem sub = new ToolStripMenuItem(shapeLabels[i]);
+                sub.Checked = (notchShape == idx);
+                sub.Click += (s, e) =>
+                {
+                    notchShape = idx;
+                    SaveUserSettings();
+                    RebuildContextMenu();
+                    SpawnSparkles(6);
+                    SetSpeech(notchShape == 1
+                        ? L("Bentuk capsule melayang aktif~ ⬭♥", "Floating capsule shape on~ ⬭♥", "浮遊カプセル形状が有効です~ ⬭♥", "떠다니는 캡슐 모양이 활성화됐어요~ ⬭♥")
+                        : L("Bentuk notch bezel aktif~ ♥", "Bezel notch shape on~ ♥", "ベゼルノッチが有効です~ ♥", "베젤 노치가 활성화됐어요~ ♥"));
+                };
+                shapeMenu.DropDownItems.Add(sub);
+            }
+            menu.Items.Add(shapeMenu);
 
             ToolStripMenuItem miniLyricItem = new ToolStripMenuItem(L(
                 "♫ Tampilkan Lirik Sinkron di Notch Mini",
@@ -3722,6 +3760,21 @@ namespace MochiNotch
 
         private GraphicsPath BuildNotchPath(float cx, float w, float h, float expandPad)
         {
+            // Floating capsule silhouette (unreleased test build): rounded rect inset from the top edge.
+            // Radius is capped so the expanded dashboard bottom corners are not clipped away;
+            // at collapsed height it is a true stadium/pill. Top inset shrinks to 0 for tiny heights
+            // (browser mini-peek strip) so the peek pill stays visible.
+            if (notchShape == 1)
+            {
+                float cw = Math.Max(Px(60), w + expandPad * 2f);
+                float topInset = Math.Min(Px(7f), Math.Max(0f, h - Px(12f)));
+                float top = Math.Max(0f, topInset - expandPad);
+                float bottom = h + expandPad;
+                RectangleF capRect = new RectangleF(cx - cw * 0.5f, top, cw, Math.Max(4f, bottom - top));
+                float capR = Math.Min(capRect.Height * 0.5f, Px(34f) + expandPad);
+                return BuildRoundRect(capRect, capR);
+            }
+
             GraphicsPath path = new GraphicsPath();
             w = Math.Max(Px(60), w + expandPad * 2f);
             h = Math.Max(Px(5), h + expandPad);
@@ -3840,10 +3893,14 @@ namespace MochiNotch
                     {
                         g.DrawPath(rimPen, mainPath);
                     }
-                    // Hide top y=0 seam so it blends seamlessly into screen bezel
-                    using (Pen topSeam = new Pen(th.BgTop, Px(2.2f)))
+                    // Hide top y=0 seam so it blends seamlessly into screen bezel (bezel-notch shape only;
+                    // in capsule mode this line would paint a floating stripe above the pill)
+                    if (notchShape == 0)
                     {
-                        g.DrawLine(topSeam, cx - w * 0.5f - Px(12), 0f, cx + w * 0.5f + Px(12), 0f);
+                        using (Pen topSeam = new Pen(th.BgTop, Px(2.2f)))
+                        {
+                            g.DrawLine(topSeam, cx - w * 0.5f - Px(12), 0f, cx + w * 0.5f + Px(12), 0f);
+                        }
                     }
                 }
 

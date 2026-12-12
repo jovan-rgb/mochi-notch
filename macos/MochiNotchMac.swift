@@ -436,6 +436,10 @@ final class MochiNotchController: NSObject {
     let fontSpeech = NSFont.systemFont(ofSize: 10.6)
     let fontTabBar = NSFont.systemFont(ofSize: 9.4, weight: .bold)
 
+    // Notch silhouette shape (unreleased test build): 0 = bezel notch, 1 = floating capsule.
+    // Default is decided in positionOnScreen (hardware-notch MacBook -> 0, elsewhere -> 1); a saved choice always wins.
+    var notchShape: Int = 0
+
     var frameTimer: Timer?
     var stoppingBg: Bool = false
 
@@ -588,6 +592,12 @@ final class MochiNotchController: NSObject {
             }
         }
 
+        // Shape default (unreleased test build): bezel notch on hardware-notch MacBooks,
+        // floating capsule elsewhere. A saved user choice always wins.
+        if UserDefaults.standard.object(forKey: "NotchShape") == nil {
+            notchShape = hardwareNotchWidth > 0 ? 0 : 1
+        }
+
         var targetX = frame.midX - (canvasW * 0.5) + horizontalOffset
         let minX = frame.minX - canvasW * 0.25
         let maxX = frame.maxX - canvasW * 0.75
@@ -696,6 +706,22 @@ final class MochiNotchController: NSObject {
         }
         themeItem.submenu = themeSub
         menu.addItem(themeItem)
+
+        let shapeItem = NSMenuItem(title: L("⬭ Bentuk Notch / Capsule", "⬭ Notch / Capsule Shape", "⬭ ノッチ / カプセル形状", "⬭ 노치 / 캡슐 모양"), action: nil, keyEquivalent: "")
+        let shapeSub = NSMenu()
+        let shapeLabels = [
+            L("Notch (Menempel di Bezel)", "Notch (Attached to Bezel)", "ノッチ（ベゼルに接続）", "노치 (베젤에 붙음)"),
+            L("Capsule (Dynamic Island Melayang)", "Capsule (Floating Dynamic Island)", "カプセル（浮遊するダイナミックアイランド）", "캡슐 (떠다니는 다이내믹 아일랜드)")
+        ]
+        for i in 0..<2 {
+            let sub = NSMenuItem(title: shapeLabels[i], action: #selector(menuSelectShape(_:)), keyEquivalent: "")
+            sub.target = self
+            sub.tag = i
+            sub.state = (notchShape == i) ? .on : .off
+            shapeSub.addItem(sub)
+        }
+        shapeItem.submenu = shapeSub
+        menu.addItem(shapeItem)
 
         // Lyrics toggles
         let miniLyrItem = NSMenuItem(
@@ -813,6 +839,16 @@ final class MochiNotchController: NSObject {
         saveSettings()
         rebuildStatusMenu()
         spawnSparkles(6)
+    }
+
+    @objc private func menuSelectShape(_ sender: NSMenuItem) {
+        notchShape = max(0, min(1, sender.tag))
+        saveSettings()
+        rebuildStatusMenu()
+        spawnSparkles(6)
+        setSpeech(notchShape == 1
+            ? L("Bentuk capsule melayang aktif~ ⬭♥", "Floating capsule shape on~ ⬭♥", "浮遊カプセル形状が有効です~ ⬭♥", "떠다니는 캡슐 모양이 활성화됐어요~ ⬭♥")
+            : L("Bentuk notch bezel aktif~ ♥", "Bezel notch shape on~ ♥", "ベゼルノッチが有効です~ ♥", "베젤 노치가 활성화됐어요~ ♥"))
     }
 
     @objc private func menuToggleMiniLyrics() {
@@ -984,6 +1020,9 @@ final class MochiNotchController: NSObject {
         if d.object(forKey: "PreferRomanizedLyrics") != nil {
             preferRomanizedLyrics = d.bool(forKey: "PreferRomanizedLyrics")
         }
+        if d.object(forKey: "NotchShape") != nil {
+            notchShape = max(0, min(1, d.integer(forKey: "NotchShape")))
+        }
         if d.object(forKey: "AutoStartEnabled") != nil {
             autoRunAtLogin = d.bool(forKey: "AutoStartEnabled")
         } else {
@@ -1002,6 +1041,7 @@ final class MochiNotchController: NSObject {
         d.set(affectionPoints, forKey: "AffectionPoints")
         d.set(showCompactLyrics, forKey: "ShowCompactLyrics")
         d.set(preferRomanizedLyrics, forKey: "PreferRomanizedLyrics")
+        d.set(notchShape, forKey: "NotchShape")
         d.set(autoRunAtLogin, forKey: "AutoStartEnabled")
     }
 
@@ -2959,18 +2999,31 @@ final class MochiNotchController: NSObject {
         ctx.setLineWidth(hwEventTimer > 0 ? 1.7 : 1.4)
         ctx.strokePath()
 
-        // Hide top y=0 seam so it merges into top Mac screen bezel
-        ctx.setStrokeColor(th.bgTop.cgColor)
-        ctx.setLineWidth(2.4)
-        ctx.move(to: CGPoint(x: cx - w * 0.5 - 14, y: 0))
-        ctx.addLine(to: CGPoint(x: cx + w * 0.5 + 14, y: 0))
-        ctx.strokePath()
+        // Hide top y=0 seam so it merges into top Mac screen bezel (bezel-notch shape only;
+        // in capsule mode this line would paint a floating stripe above the pill)
+        if notchShape == 0 {
+            ctx.setStrokeColor(th.bgTop.cgColor)
+            ctx.setLineWidth(2.4)
+            ctx.move(to: CGPoint(x: cx - w * 0.5 - 14, y: 0))
+            ctx.addLine(to: CGPoint(x: cx + w * 0.5 + 14, y: 0))
+            ctx.strokePath()
+        }
         ctx.restoreGState()
 
         drawParticles(ctx: ctx)
     }
 
     private func buildNotchCGPath(cx: CGFloat, w: CGFloat, h: CGFloat) -> CGPath {
+        // Floating capsule silhouette (unreleased test build): rounded rect inset from the top edge.
+        // Radius is capped so expanded dashboard bottom corners are not clipped away; at collapsed
+        // height it is a true stadium/pill. Top inset shrinks to 0 for tiny heights (mini-peek strip).
+        if notchShape == 1 {
+            let topInset = min(7.0, max(0.0, h - 12.0))
+            let rect = CGRect(x: cx - w * 0.5, y: topInset, width: w, height: max(4.0, h - topInset))
+            let r = min(rect.height * 0.5, 34.0)
+            return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+        }
+
         let er = max(1.0, min(13.0, h * 0.36))
         let br = max(2.0, min(20.0, min(w * 0.25, h * 0.48)))
         let left = cx - w * 0.5

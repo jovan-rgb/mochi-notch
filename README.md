@@ -20,6 +20,7 @@ Widget **Notch / Dynamic Island** bergaya imut (Kawaii) untuk **Windows 10 / 11*
 
 ## ✨ Fitur Utama
 - **Animasi Pegas Halus (60 FPS)** & transparansi per-piksel (`UpdateLayeredWindow` / `CoreGraphics`) — area di luar notch 100% tembus klik!
+- **⬭ Bentuk Notch / Capsule**: pilih siluet menempel bezel (default di MacBook ber-notch) atau pill capsule melayang ala Dynamic Island (default di Windows & layar eksternal) dari menu klik kanan — pilihan tersimpan otomatis.
 - **🚀 Auto-Run Otomatis Saat Windows / macOS Menyala**:
   - Otomatis mendaftarkan diri di **Windows Startup (`HKCU\...\Run`)** maupun **macOS Login (`~/Library/LaunchAgents`)** sejak pertama kali dijalankan (bahkan untuk versi portable `MochiNotch.exe` maupun setelah drag `MochiNotch.app` ke `Applications`), serta dapat dinyalakan/dimatikan dalam 1 klik lewat menu **Klik Kanan / Menu Bar**.
 - **⚡📶🎧 Animasi Dynamic Island Status Hardware (*Charging, Wi-Fi & Bluetooth*)**:
