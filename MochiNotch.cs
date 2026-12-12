@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.3.0")]
+[assembly: AssemblyVersion("1.12.4.0")]
 
 namespace MochiNotch
 {
@@ -691,6 +691,14 @@ namespace MochiNotch
         private readonly int canvasH;
         private Bitmap surfaceBmp;
 
+        // Cached dashboard fonts (v1.12.4 smoothness fix): created ONCE instead of allocating/disposing
+        // HFONTs every rendered frame (header + speech + 6 tabs). Per-frame font churn during tab
+        // transitions (old+new content drawn together) caused visible hitching on weaker machines.
+        private Font fontPetName;
+        private Font fontPetLevel;
+        private Font fontSpeech;
+        private Font fontTabBar;
+
         // Positioning
         private int screenIndex = 0;
         private int horizontalOffset = 0;
@@ -761,7 +769,6 @@ namespace MochiNotch
         private float tabPillW = 0f;
         private float tabPillVelW = 0f;
         private const float TabTransitionDurationSec = 0.42f; // v1.12.3: slightly longer for a gentler morph
-        private int tabRenderSkipCounter = 0; // v1.12.3: tab transitions render at 30 FPS (every 2nd tick)
 
         // Calendar & Daily Activity + Date Notification
         private readonly List<CalendarActivity> calendarActivities = new List<CalendarActivity>();
@@ -801,7 +808,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.3";
+        public const string AppVersionString = "1.12.4";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -1011,6 +1018,10 @@ namespace MochiNotch
             canvasW = PxI(508);
             canvasH = PxI(264);
             surfaceBmp = new Bitmap(canvasW, canvasH, PixelFormat.Format32bppArgb);
+            fontPetName = new Font("Segoe UI", 9.5f, FontStyle.Bold, GraphicsUnit.Point);
+            fontPetLevel = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point);
+            fontSpeech = new Font("Segoe UI", 8.3f, FontStyle.Regular, GraphicsUnit.Point);
+            fontTabBar = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point);
 
             themes = new NotchTheme[]
             {
@@ -3349,6 +3360,9 @@ namespace MochiNotch
                     particles.RemoveAt(i);
             }
 
+            // Bound particle RAM: hearts/sparkles self-expire, this is just a hard safety cap
+            if (particles.Count > 90) particles.RemoveRange(0, particles.Count - 90);
+
             // Sleepy 'zZz' particle every ~1.8s if very idle
             if (!effectiveBrowserHide && !isExpanded && !pomoRunning && idleSeconds > 45f && rng.NextDouble() < 0.014)
             {
@@ -3400,12 +3414,10 @@ namespace MochiNotch
                 SampleSystemStats();
             }
 
-            // v1.12.3: during a tab transition, render at 30 FPS (every 2nd tick) — render CPU during the
-            // ~0.42s morph is roughly halved, RAM is unchanged (same surface bitmap, just fewer redraws).
-            // Outside transitions everything stays at full 60 FPS exactly as before.
-            tabRenderSkipCounter++;
-            if (tabTransitionT >= 1f || (tabRenderSkipCounter % 2) == 0)
-                RenderLayeredNotch(clientMouse, effectiveBrowserHide);
+            // v1.12.4: tab transitions render at FULL 60 FPS again. The v1.12.3 30 FPS cap felt laggy/heavy
+            // (33ms frame steps are visibly choppy); the cost difference is only during the ~0.42s morph,
+            // and RAM is identical either way (same surface bitmap). Easing/duration from v1.12.3 stay.
+            RenderLayeredNotch(clientMouse, effectiveBrowserHide);
         }
 
         private void StartGpuMonitorThread()
@@ -4050,15 +4062,13 @@ namespace MochiNotch
             };
             string petDisplayName = locMascots[mascotIndex];
             float infoLeft = petBox.Right + Px(10);
-            using (Font nameF = new Font("Segoe UI", 9.5f, FontStyle.Bold, GraphicsUnit.Point))
-            using (Font lvlF = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
             using (SolidBrush nb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             using (SolidBrush ab = new SolidBrush(WithAlpha(th.Accent, alpha)))
             {
-                g.DrawString(petDisplayName, nameF, nb, infoLeft, Px(12));
-                SizeF ns = g.MeasureString(petDisplayName, nameF);
+                g.DrawString(petDisplayName, fontPetName, nb, infoLeft, Px(12));
+                SizeF ns = g.MeasureString(petDisplayName, fontPetName);
                 string lvlStr = "♥ Lv." + affectionLevel;
-                g.DrawString(lvlStr, lvlF, ab, infoLeft + ns.Width + Px(4), Px(14));
+                g.DrawString(lvlStr, fontPetLevel, ab, infoLeft + ns.Width + Px(4), Px(14));
             }
 
             // Cute Speech Bubble (or Live Hardware Event Banner when a Charging / Wi-Fi / Bluetooth event fires while expanded!)
@@ -4092,7 +4102,6 @@ namespace MochiNotch
                 using (GraphicsPath bp = BuildRoundRect(bubbleRect, Px(11)))
                 using (SolidBrush bb = new SolidBrush(WithAlpha(hoveredZoneId == "speech" ? th.CardHover : th.CardBg, alpha)))
                 using (Pen bpen = new Pen(WithAlpha(th.Accent, alpha * 0.30f), Px(1f)))
-                using (Font sf = new Font("Segoe UI", 8.3f, FontStyle.Regular, GraphicsUnit.Point))
                 using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 {
                     g.FillPath(bb, bp);
@@ -4104,7 +4113,7 @@ namespace MochiNotch
                         Trimming = StringTrimming.EllipsisCharacter
                     };
                     RectangleF textPad = new RectangleF(bubbleRect.X + Px(9), bubbleRect.Y + Px(2), bubbleRect.Width - Px(16), bubbleRect.Height - Px(4));
-                    g.DrawString(speechText, sf, sb, textPad, fmt);
+                    g.DrawString(speechText, fontSpeech, sb, textPad, fmt);
                 }
             }
 
@@ -4170,12 +4179,11 @@ namespace MochiNotch
 
                 using (GraphicsPath tp = BuildRoundRect(tr, Px(12)))
                 using (SolidBrush tb = new SolidBrush(WithAlpha(tabBg, alpha * (1f - cover * 0.85f))))
-                using (Font tf = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point))
                 using (SolidBrush txtB = new SolidBrush(WithAlpha(tabFg, alpha)))
                 {
                     g.FillPath(tb, tp);
                     StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
-                    g.DrawString(tabTitles[i], tf, txtB, tr, cfmt);
+                    g.DrawString(tabTitles[i], fontTabBar, txtB, tr, cfmt);
                 }
             }
 
@@ -5874,7 +5882,7 @@ namespace MochiNotch
                     // Ignore transient Win32 / UIA errors when windows close mid-enumeration
                 }
 
-                Thread.Sleep(420);
+                Thread.Sleep(550); // browser-tab scan 420ms -> 550ms (auto-hide reaction still sub-second)
             }
         }
 
@@ -6903,8 +6911,18 @@ namespace MochiNotch
                 CachedLyricsData fetched = FetchBestLyricsMultiSource(rawTitle, rawArtist, durationSec);
                 lock (lyricsLock)
                 {
-                    if (lyricsCache.Count > 40)
-                        lyricsCache.Clear();
+                    // Bound lyrics RAM: keep at most 24 tracks, evict one entry at a time
+                    // instead of the old ">40 then clear everything" spike. (Safe subset of v1.12.2, kept in v1.12.4)
+                    if (!lyricsCache.ContainsKey(key))
+                    {
+                        while (lyricsCache.Count >= 24)
+                        {
+                            string victim = null;
+                            foreach (string k in lyricsCache.Keys) { victim = k; break; }
+                            if (victim == null) break;
+                            lyricsCache.Remove(victim);
+                        }
+                    }
                     lyricsCache[key] = fetched;
 
                     if (myGen == lyricsRequestGen && string.Equals(lyricsCurrentKey, key, StringComparison.OrdinalIgnoreCase))
@@ -9941,6 +9959,10 @@ namespace MochiNotch
                     trayIcon.Dispose();
                 }
                 if (contextMenu != null) contextMenu.Dispose();
+                if (fontPetName != null) fontPetName.Dispose();
+                if (fontPetLevel != null) fontPetLevel.Dispose();
+                if (fontSpeech != null) fontSpeech.Dispose();
+                if (fontTabBar != null) fontTabBar.Dispose();
                 if (surfaceBmp != null) surfaceBmp.Dispose();
                 for (int i = 0; i < droppedFiles.Count; i++)
                     droppedFiles[i].Dispose();

@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.12.3"
+let AppVersionString = "1.12.4"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -293,7 +293,6 @@ final class MochiNotchController: NSObject {
     var tabPillW: CGFloat = 0
     var tabPillVelW: CGFloat = 0
     let tabTransitionDurationSec: CGFloat = 0.42 // v1.12.3: slightly longer for a gentler morph
-    var tabRenderSkipCounter: Int = 0 // v1.12.3: tab transitions render at 30 FPS (every 2nd tick)
 
     // Pet states
     var animTime: CGFloat = 0
@@ -428,6 +427,14 @@ final class MochiNotchController: NSObject {
     var pendingSpeechFromBg: String? = nil
     var pendingMenuRebuildFromBg: Bool = false
     let launchedAfterOta: Bool
+
+    // Cached dashboard fonts (v1.12.4 smoothness fix): reused every frame instead of allocating
+    // new NSFonts per rendered frame (header + speech + 6 tabs) — per-frame font churn during
+    // tab transitions (old+new content drawn together) caused visible hitching.
+    let fontPetName = NSFont.systemFont(ofSize: 12, weight: .bold)
+    let fontPetLevel = NSFont.systemFont(ofSize: 10.2, weight: .bold)
+    let fontSpeech = NSFont.systemFont(ofSize: 10.6)
+    let fontTabBar = NSFont.systemFont(ofSize: 9.4, weight: .bold)
 
     var frameTimer: Timer?
     var stoppingBg: Bool = false
@@ -1252,6 +1259,9 @@ final class MochiNotchController: NSObject {
             }
         }
 
+        // Bound particle RAM: hearts/sparkles self-expire, this is just a hard safety cap
+        if particles.count > 90 { particles.removeFirst(particles.count - 90) }
+
         if !isExpanded && !pomoRunning && idleSeconds > 45 && Double.random(in: 0...1) < 0.014 {
             let petX = canvasW * 0.5 - curW * 0.5 + 36
             particles.append(FloatingParticle(
@@ -1289,13 +1299,10 @@ final class MochiNotchController: NSObject {
             sampleSystemStats()
         }
 
-        // v1.12.3: during a tab transition, render at 30 FPS (every 2nd tick) — render CPU during the
-        // ~0.42s morph is roughly halved, RAM is unchanged (same canvas, just fewer redraws).
-        // Outside transitions everything stays at full 60 FPS exactly as before.
-        tabRenderSkipCounter += 1
-        if tabTransitionT >= 1 || tabRenderSkipCounter % 2 == 0 {
-            canvasView.needsDisplay = true
-        }
+        // v1.12.4: tab transitions render at FULL 60 FPS again. The v1.12.3 30 FPS cap felt laggy/heavy
+        // (33ms frame steps are visibly choppy); the cost difference is only during the ~0.42s morph,
+        // and RAM is identical either way (same canvas). Easing/duration from v1.12.3 stay.
+        canvasView.needsDisplay = true
     }
 
     private func updateHoveredZone(at pt: CGPoint) {
@@ -2355,7 +2362,12 @@ final class MochiNotchController: NSObject {
             let fetched = Self.fetchBestLyricsMultiSource(rawTitle: rawTitle, rawArtist: rawArtist, durationSec: durationSec)
             guard let self = self else { return }
             self.lyricsLock.lock()
-            if self.lyricsCache.count > 40 { self.lyricsCache.removeAll() }
+            // Bound lyrics RAM: keep at most 24 tracks, evict one entry at a time. (Safe subset of v1.12.2, kept in v1.12.4)
+            if self.lyricsCache[key] == nil {
+                while self.lyricsCache.count >= 24, let victim = self.lyricsCache.keys.first {
+                    self.lyricsCache.removeValue(forKey: victim)
+                }
+            }
             self.lyricsCache[key] = fetched
             if self.lyricsRequestGen == myGen && self.lyricsCurrentKey == key {
                 self.applyCachedLyricsLocked(fetched)
@@ -3147,10 +3159,9 @@ final class MochiNotchController: NSObject {
         ]
         let infoLeft = petBox.maxX + 10
         let petName = mascotNames[mascotIndex]
-        let nameF = NSFont.systemFont(ofSize: 12, weight: .bold)
-        let ns = measureText(petName, font: nameF)
-        drawText(petName, in: CGRect(x: infoLeft, y: 11, width: ns.width + 6, height: 20), font: nameF, color: th.textPrimary.withFactor(alpha))
-        drawText("♥ Lv.\(affectionLevel)", in: CGRect(x: infoLeft + ns.width + 6, y: 12, width: 70, height: 18), font: NSFont.systemFont(ofSize: 10.2, weight: .bold), color: th.accent.withFactor(alpha))
+        let ns = measureText(petName, font: fontPetName)
+        drawText(petName, in: CGRect(x: infoLeft, y: 11, width: ns.width + 6, height: 20), font: fontPetName, color: th.textPrimary.withFactor(alpha))
+        drawText("♥ Lv.\(affectionLevel)", in: CGRect(x: infoLeft + ns.width + 6, y: 12, width: 70, height: 18), font: fontPetLevel, color: th.accent.withFactor(alpha))
 
         let bubbleRect = CGRect(x: infoLeft, y: 39, width: max(100, right - infoLeft), height: 37)
         hitZones.append(HitZone(id: "speech", rect: bubbleRect))
@@ -3163,7 +3174,7 @@ final class MochiNotchController: NSObject {
             drawText(activeHwEventSub, in: CGRect(x: tx, y: bubbleRect.minY + 19, width: tw, height: 14), font: NSFont.systemFont(ofSize: 9.2, weight: .semibold), color: activeHwEventColor.withFactor(alpha))
         } else {
             fillRoundRect(ctx, bubbleRect, radius: 11, fill: (hoveredZoneId == "speech" ? th.cardHover : th.cardBg).withFactor(alpha), stroke: th.accent.withFactor(alpha * 0.3))
-            drawText(speechText, in: bubbleRect.insetBy(dx: 9, dy: 2), font: NSFont.systemFont(ofSize: 10.6), color: th.textPrimary.withFactor(alpha))
+            drawText(speechText, in: bubbleRect.insetBy(dx: 9, dy: 2), font: fontSpeech, color: th.textPrimary.withFactor(alpha))
         }
 
         // 6 Localized Tabs
@@ -3205,7 +3216,7 @@ final class MochiNotchController: NSObject {
             let tabBg = (hoveredZoneId == tid && cover < 0.5) ? th.cardHover : th.cardBg
             let tabFg = th.textPrimary.blendedToward(rgba(24, 16, 28), fraction: cover)
             fillRoundRect(ctx, tr, radius: 12, fill: tabBg.withFactor(alpha * (1 - cover * 0.85)))
-            drawText(tabTitles[i], in: tr, font: NSFont.systemFont(ofSize: 9.4, weight: .bold), color: tabFg.withFactor(alpha), align: .center)
+            drawText(tabTitles[i], in: tr, font: fontTabBar, color: tabFg.withFactor(alpha), align: .center)
         }
 
         // Dynamic Island morph: outgoing slides/fades/scales out, incoming springs in
@@ -4448,7 +4459,7 @@ final class MochiNotchController: NSObject {
                     prevBtDevices = curBtDevices
                 }
 
-                Thread.sleep(forTimeInterval: 1.2)
+                Thread.sleep(forTimeInterval: 1.8) // connectivity poll 1.2s -> 1.8s (toasts still appear within ~2s)
             }
         }
     }
