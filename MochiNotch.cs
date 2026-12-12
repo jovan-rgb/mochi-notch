@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.7.0")]
+[assembly: AssemblyVersion("1.12.8.0")]
 
 namespace MochiNotch
 {
@@ -812,7 +812,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.7";
+        public const string AppVersionString = "1.12.8";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -4124,9 +4124,29 @@ namespace MochiNotch
                 string lvlStr = "♥ Lv." + affectionLevel;
                 float lvlX = infoLeft + ns.Width + Px(4);
                 g.DrawString(lvlStr, fontPetLevel, ab, lvlX, Px(14));
-                // Live wall clock with seconds in the expanded header (v1.12.7)
+                // Live wall clock with seconds in the expanded header (v1.12.7).
+                // v1.12.8: never overlap the top-right button row (the OTA badge extends that row
+                // leftwards): draw HH:mm:ss only if it fits before the buttons, else the shorter
+                // HH:mm, else skip the clock entirely (the OTA badge takes priority).
+                float buttonsTotalWCalc = 0f;
+                foreach (string tid in topIds)
+                {
+                    float bw = (tid == "btn_ota") ? Px(44) : ((tid == "btn_lang") ? Px(28) : btnSize);
+                    buttonsTotalWCalc += bw + btnGap;
+                }
+                if (topIds.Length > 0) buttonsTotalWCalc -= btnGap;
+                float buttonsLeft = right - buttonsTotalWCalc;
                 SizeF ls = g.MeasureString(lvlStr, fontPetLevel);
-                g.DrawString(DateTime.Now.ToString("HH:mm:ss"), fontPetLevel, cb, lvlX + ls.Width + Px(10), Px(14));
+                float clockX = lvlX + ls.Width + Px(10);
+                string clockStr = DateTime.Now.ToString("HH:mm:ss");
+                SizeF cs = g.MeasureString(clockStr, fontPetLevel);
+                if (clockX + cs.Width > buttonsLeft - Px(8))
+                {
+                    clockStr = DateTime.Now.ToString("HH:mm");
+                    cs = g.MeasureString(clockStr, fontPetLevel);
+                }
+                if (clockX + cs.Width <= buttonsLeft - Px(8))
+                    g.DrawString(clockStr, fontPetLevel, cb, clockX, Px(14));
             }
 
             // Cute Speech Bubble (or Live Hardware Event Banner when a Charging / Wi-Fi / Bluetooth event fires while expanded!)
