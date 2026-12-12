@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.12.1"
+let AppVersionString = "1.12.3"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -292,7 +292,8 @@ final class MochiNotchController: NSObject {
     var tabPillVelX: CGFloat = 0 // per-frame pill movement (drives the subtle liquid stretch in draw)
     var tabPillW: CGFloat = 0
     var tabPillVelW: CGFloat = 0
-    let tabTransitionDurationSec: CGFloat = 0.34
+    let tabTransitionDurationSec: CGFloat = 0.42 // v1.12.3: slightly longer for a gentler morph
+    var tabRenderSkipCounter: Int = 0 // v1.12.3: tab transitions render at 30 FPS (every 2nd tick)
 
     // Pet states
     var animTime: CGFloat = 0
@@ -1288,7 +1289,13 @@ final class MochiNotchController: NSObject {
             sampleSystemStats()
         }
 
-        canvasView.needsDisplay = true
+        // v1.12.3: during a tab transition, render at 30 FPS (every 2nd tick) — render CPU during the
+        // ~0.42s morph is roughly halved, RAM is unchanged (same canvas, just fewer redraws).
+        // Outside transitions everything stays at full 60 FPS exactly as before.
+        tabRenderSkipCounter += 1
+        if tabTransitionT >= 1 || tabRenderSkipCounter % 2 == 0 {
+            canvasView.needsDisplay = true
+        }
     }
 
     private func updateHoveredZone(at pt: CGPoint) {
@@ -3205,21 +3212,27 @@ final class MochiNotchController: NSObject {
         let contentRect = CGRect(x: left, y: 117, width: innerW, height: 99)
         if let outgoing = outgoingTab, outgoing != activeTab, tabTransitionT < 1 {
             let t = max(0.0, min(1.0, tabTransitionT))
-            let inv = 1 - t
-            let easeOut = 1 - inv * inv * inv // easeOutCubic for motion
+            // v1.12.3 smoother motion: easeInOutCubic (gentle start AND gentle landing) instead of easeOutCubic
+            let ease: CGFloat
+            if t < 0.5 {
+                ease = 4 * t * t * t
+            } else {
+                let u = -2 * t + 2
+                ease = 1 - (u * u * u) / 2
+            }
             let fadeIn = t * t * (3 - 2 * t) // smoothstep for opacity crossfade
 
             // Outgoing tab first (directional slide + shrink); its hit zones are discarded afterwards
             let zoneMark = hitZones.count
             drawTabContentTransformed(ctx: ctx, th: th, tab: outgoing, area: contentRect, alpha: alpha * (1 - fadeIn),
-                                      offX: -tabTransitionDir * easeOut * 16, offY: -easeOut * 3, scale: 1 - 0.025 * easeOut)
+                                      offX: -tabTransitionDir * ease * 16, offY: -ease * 3, scale: 1 - 0.025 * ease)
             if hitZones.count > zoneMark {
                 hitZones.removeLast(hitZones.count - zoneMark)
             }
 
             // Incoming tab slides in from the travel direction, rising + settling to full size
             drawTabContentTransformed(ctx: ctx, th: th, tab: activeTab, area: contentRect, alpha: alpha * fadeIn,
-                                      offX: tabTransitionDir * (1 - easeOut) * 16, offY: (1 - easeOut) * 5, scale: 0.97 + 0.03 * easeOut)
+                                      offX: tabTransitionDir * (1 - ease) * 16, offY: (1 - ease) * 5, scale: 0.97 + 0.03 * ease)
         } else {
             drawTabContent(ctx: ctx, th: th, tab: activeTab, area: contentRect, alpha: alpha)
         }

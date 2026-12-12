@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.1.0")]
+[assembly: AssemblyVersion("1.12.3.0")]
 
 namespace MochiNotch
 {
@@ -760,7 +760,8 @@ namespace MochiNotch
         private float tabPillVelX = 0f; // per-frame pill movement (drives the subtle liquid stretch in draw)
         private float tabPillW = 0f;
         private float tabPillVelW = 0f;
-        private const float TabTransitionDurationSec = 0.34f;
+        private const float TabTransitionDurationSec = 0.42f; // v1.12.3: slightly longer for a gentler morph
+        private int tabRenderSkipCounter = 0; // v1.12.3: tab transitions render at 30 FPS (every 2nd tick)
 
         // Calendar & Daily Activity + Date Notification
         private readonly List<CalendarActivity> calendarActivities = new List<CalendarActivity>();
@@ -800,7 +801,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.1";
+        public const string AppVersionString = "1.12.3";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -3399,7 +3400,12 @@ namespace MochiNotch
                 SampleSystemStats();
             }
 
-            RenderLayeredNotch(clientMouse, effectiveBrowserHide);
+            // v1.12.3: during a tab transition, render at 30 FPS (every 2nd tick) — render CPU during the
+            // ~0.42s morph is roughly halved, RAM is unchanged (same surface bitmap, just fewer redraws).
+            // Outside transitions everything stays at full 60 FPS exactly as before.
+            tabRenderSkipCounter++;
+            if (tabTransitionT >= 1f || (tabRenderSkipCounter % 2) == 0)
+                RenderLayeredNotch(clientMouse, effectiveBrowserHide);
         }
 
         private void StartGpuMonitorThread()
@@ -4178,19 +4184,22 @@ namespace MochiNotch
             if (outgoingTab >= 0 && outgoingTab != activeTab && tabTransitionT < 1f)
             {
                 float t = Math.Max(0f, Math.Min(1f, tabTransitionT));
-                float easeOut = 1f - (float)Math.Pow(1f - t, 3); // easeOutCubic for motion
+                // v1.12.3 smoother motion: easeInOutCubic (gentle start AND gentle landing) instead of easeOutCubic
+                float ease = (t < 0.5f)
+                    ? 4f * t * t * t
+                    : 1f - (float)Math.Pow(-2f * t + 2f, 3) / 2f;
                 float fadeIn = t * t * (3f - 2f * t); // smoothstep for opacity crossfade
 
                 // Outgoing tab first (directional slide + shrink); its hit zones are discarded afterwards
                 int zoneMark = hitZones.Count;
                 DrawTabContentTransformed(g, th, outgoingTab, contentRect, alpha * (1f - fadeIn),
-                    -tabTransitionDir * easeOut * Px(16), -easeOut * Px(3), 1f - 0.025f * easeOut);
+                    -tabTransitionDir * ease * Px(16), -ease * Px(3), 1f - 0.025f * ease);
                 if (hitZones.Count > zoneMark)
                     hitZones.RemoveRange(zoneMark, hitZones.Count - zoneMark);
 
                 // Incoming tab slides in from the travel direction, rising + settling to full size
                 DrawTabContentTransformed(g, th, activeTab, contentRect, alpha * fadeIn,
-                    tabTransitionDir * (1f - easeOut) * Px(16), (1f - easeOut) * Px(5), 0.97f + 0.03f * easeOut);
+                    tabTransitionDir * (1f - ease) * Px(16), (1f - ease) * Px(5), 0.97f + 0.03f * ease);
             }
             else
             {
