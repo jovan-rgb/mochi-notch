@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.5.0")]
+[assembly: AssemblyVersion("1.12.6.0")]
 
 namespace MochiNotch
 {
@@ -203,6 +203,9 @@ namespace MochiNotch
         public const int WM_COPYGLOBALDATA = 0x0049;
         public const int WM_POWERBROADCAST = 0x0218;
         public const int PBT_APMPOWERSTATUSCHANGE = 0x000A;
+        public const int WM_CLOSE = 0x0010;
+        public const int WM_SYSCOMMAND = 0x0112;
+        public const int SC_CLOSE = 0xF060;
         public const int WM_DEVICECHANGE = 0x0219;
         public const uint MSGFLT_ALLOW = 1;
 
@@ -711,6 +714,7 @@ namespace MochiNotch
         private bool isHovering = false;
         private bool isPinned = false;
         private bool isHiddenToTray = false;
+        private volatile bool allowFormClose = false; // only tray Exit / OTA relaunch may truly close the form (Alt+F4 must not)
         private float curW, curH;
         private float velW, velH;
         private float expandBlend = 0f;
@@ -808,7 +812,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.5";
+        public const string AppVersionString = "1.12.6";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -1081,7 +1085,7 @@ namespace MochiNotch
             themes[0].CardBg = Color.FromArgb(26, 255, 240, 248);
 
             curW = Px(240);
-            curH = Px(38);
+            curH = Px(50); // v1.12.6: compact notch is taller to fit the date line under the clock
 
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -1170,8 +1174,37 @@ namespace MochiNotch
             }
         }
 
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            // Alt+F4 must never close the notch (users hit Alt+F4 to close OTHER apps, e.g. before shutdown).
+            // If expanded, Alt+F4 just collapses it like clicking outside; if compact, it is ignored entirely.
+            if (keyData == (Keys.Alt | Keys.F4))
+            {
+                if (isExpanded)
+                {
+                    isExpanded = false;
+                    isPinned = false;
+                }
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
         protected override void WndProc(ref Message m)
         {
+            // Swallow system close requests (Alt+F4 sends WM_CLOSE / SC_CLOSE to the active window).
+            // Only the tray Exit menu and OTA relaunch set allowFormClose and may truly close the form.
+            if (!allowFormClose && (m.Msg == NativeMethods.WM_CLOSE ||
+                (m.Msg == NativeMethods.WM_SYSCOMMAND && (m.WParam.ToInt32() & 0xFFF0) == NativeMethods.SC_CLOSE)))
+            {
+                if (isExpanded)
+                {
+                    isExpanded = false;
+                    isPinned = false;
+                }
+                m.Result = IntPtr.Zero;
+                return;
+            }
             if (m.Msg == NativeMethods.WM_DROPFILES)
             {
                 HandleWmDropFiles(m.WParam);
@@ -1743,6 +1776,7 @@ namespace MochiNotch
             {
                 SaveUserSettings();
                 trayIcon.Visible = false;
+                allowFormClose = true; // intentional exit from tray: permitted to close the form
                 Application.Exit();
             };
             menu.Items.Add(exitItem);
@@ -3256,7 +3290,7 @@ namespace MochiNotch
             else if (isHovering)
             {
                 targetW = Px(316);
-                targetH = Px(48);
+                targetH = Px(54);
             }
             else
             {
@@ -3265,7 +3299,7 @@ namespace MochiNotch
                     targetW = Px(372);
                 else
                     targetW = (pomoRunning || droppedFiles.Count > 0) ? Px(264) : Px(236);
-                targetH = Px(38);
+                targetH = Px(50); // v1.12.6: room for date line under the clock (was 38)
             }
 
             // Smooth critically-damped bouncy spring physics (snappier when auto-opening or popping a hardware event toast!)
@@ -3854,6 +3888,19 @@ namespace MochiNotch
             PushBitmapToLayeredWindow(surfaceBmp);
         }
 
+        private string GetCompactDateString()
+        {
+            CultureInfo ci;
+            switch (langIndex)
+            {
+                case 1: ci = CultureInfo.GetCultureInfo("en-US"); break;
+                case 2: ci = CultureInfo.GetCultureInfo("ja-JP"); break;
+                case 3: ci = CultureInfo.GetCultureInfo("ko-KR"); break;
+                default: ci = CultureInfo.GetCultureInfo("id-ID"); break;
+            }
+            return DateTime.Now.ToString("ddd, d MMM yyyy", ci);
+        }
+
         private void DrawCompactOrHoverContent(Graphics g, NotchTheme th, float cx, float w, float h, Point clientMouse)
         {
             float alphaFactor = Math.Max(0f, Math.Min(1f, 1f - expandBlend * 2.8f));
@@ -3875,14 +3922,20 @@ namespace MochiNotch
             float petY = midY + Px(2);
             DrawKawaiiMascot(g, petX, petY, Px(13.5f), clientMouse, alphaFactor);
 
-            // Center-Left: Live Clock
+            // Center-Left: Live Clock + calendar date under it (v1.12.6)
             string timeStr = DateTime.Now.ToString("HH:mm");
             using (Font timeFont = new Font("Segoe UI", 10.2f, FontStyle.Bold, GraphicsUnit.Point))
             using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alphaFactor)))
             {
                 SizeF ts = g.MeasureString(timeStr, timeFont);
                 float tx = left + Px(52);
-                g.DrawString(timeStr, timeFont, tb, tx, midY - ts.Height * 0.5f);
+                float timeY = midY - ts.Height * 0.5f - Px(6f);
+                g.DrawString(timeStr, timeFont, tb, tx, timeY);
+                using (Font dateFont = new Font("Segoe UI", 7.2f, FontStyle.Regular, GraphicsUnit.Point))
+                using (SolidBrush db = new SolidBrush(WithAlpha(th.TextSecondary, alphaFactor * 0.92f)))
+                {
+                    g.DrawString(GetCompactDateString(), dateFont, db, tx + Px(1f), timeY + ts.Height + Px(1f));
+                }
 
                 if (isHovering && !isExpanded && w > Px(275))
                 {
@@ -9878,6 +9931,7 @@ namespace MochiNotch
                         BeginInvoke(new Action(() =>
                         {
                             if (trayIcon != null) trayIcon.Visible = false;
+                            allowFormClose = true; // intentional exit for OTA relaunch: permitted to close
                             Application.Exit();
                         }));
                     }

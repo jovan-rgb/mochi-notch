@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.12.5"
+let AppVersionString = "1.12.6"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -270,7 +270,7 @@ final class MochiNotchController: NSObject {
     var autoRunAtLogin: Bool = true
     var isHiddenToMenuBar: Bool = false
     var curW: CGFloat = 240
-    var curH: CGFloat = 38
+    var curH: CGFloat = 50 // v1.12.6: compact notch taller for the date line under the clock
     var velW: CGFloat = 0
     var velH: CGFloat = 0
     var expandBlend: CGFloat = 0
@@ -1182,7 +1182,7 @@ final class MochiNotchController: NSObject {
             targetH = 55
         } else if isHovering {
             targetW = max(316, minNotchW + 46)
-            targetH = 48
+            targetH = 54
         } else {
             if hasActiveCompactMiniLyric() && !pomoRunning {
                 targetW = max(374, minNotchW + 110)
@@ -1191,7 +1191,7 @@ final class MochiNotchController: NSObject {
             } else {
                 targetW = minNotchW
             }
-            targetH = 38
+            targetH = 50 // v1.12.6: room for date line under the clock (was 38)
         }
 
         let stiffness: CGFloat = autoExpandedByDragApproach ? 0.34 : ((hwEventTimer > 0 && !isExpanded) ? 0.27 : (isExpanded ? 0.20 : 0.22))
@@ -3047,7 +3047,13 @@ final class MochiNotchController: NSObject {
 
         // If MacBook has a physical camera notch in the center, place clock nicely on left wing when compact
         let tx = left + 50
-        drawText(timeStr, in: CGRect(x: tx, y: 0, width: ts.width + 8, height: h), font: timeFont, color: th.textPrimary.withFactor(alpha))
+        drawText(timeStr, in: CGRect(x: tx, y: 7, width: ts.width + 8, height: 20), font: timeFont, color: th.textPrimary.withFactor(alpha))
+
+        // Calendar date under the clock (v1.12.6)
+        let dateFmt = DateFormatter()
+        dateFmt.locale = Locale(identifier: langIndex == 1 ? "en_US" : (langIndex == 2 ? "ja_JP" : (langIndex == 3 ? "ko_KR" : "id_ID")))
+        dateFmt.dateFormat = "EEE, d MMM yyyy"
+        drawText(dateFmt.string(from: Date()), in: CGRect(x: tx + 1, y: 28, width: 150, height: 13), font: NSFont.systemFont(ofSize: 9.5), color: th.textSecondary.withFactor(alpha * 0.92))
 
         mediaLock.lock()
         let npTitle = nowPlayingTitle
