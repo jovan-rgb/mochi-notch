@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.11.0")]
+[assembly: AssemblyVersion("1.12.12.0")]
 
 namespace MochiNotch
 {
@@ -609,7 +609,8 @@ namespace MochiNotch
         WifiDisconnected = 4,
         BluetoothConnected = 5,
         BluetoothDisconnected = 6,
-        CalendarReminder = 7
+        CalendarReminder = 7,
+        WeatherAlert = 8
     }
 
     internal sealed class CalendarActivity
@@ -856,7 +857,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.11";
+        public const string AppVersionString = "1.12.12";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -870,6 +871,25 @@ namespace MochiNotch
         private volatile bool otaCheckedOnce = false;
         private volatile string pendingUiSpeechFromBg = null;
         private volatile bool pendingRebuildMenuFromBg = false;
+
+        // Live weather (v1.12.12): IP-based location + Open-Meteo (no API key), refreshed every 30 min.
+        // Alerts fire once per day per kind (rain approaching / overcast) via pendingWeatherAlertDetail.
+        private volatile bool weatherReady = false;
+        private volatile bool weatherIsFetching = false;
+        private volatile float weatherTempC = 0f;
+        private volatile int weatherCode = -1;
+        private volatile int weatherCloudCover = -1;
+        private volatile int weatherRainProbNext3h = -1;
+        private volatile bool weatherIsDay = true;
+        private volatile string weatherCity = "";
+        private volatile string weatherCountry = "";
+        private volatile string pendingWeatherAlertDetail = null;
+        private double weatherLat = 0.0;
+        private double weatherLon = 0.0;
+        private bool weatherHasLocation = false;
+        private string lastWeatherRainAlertDay = "";
+        private string lastWeatherCloudAlertDay = "";
+        private Thread weatherThread;
         private readonly bool launchedAfterOta;
         private Thread otaCheckerThread;
 
@@ -1185,6 +1205,7 @@ namespace MochiNotch
             StartGpuMonitorThread();
             StartConnectivityWatcherThread();
             StartOtaBackgroundChecker();
+            StartWeatherBackgroundThread();
 
             frameTimer = new System.Windows.Forms.Timer();
             frameTimer.Interval = 16; // ~60 FPS smooth spring & eye tracking
@@ -2607,6 +2628,9 @@ namespace MochiNotch
                             "オリジナル文字 (漢字/ハングル) に戻したよ~ ♪",
                             "원본 문자 (한글/한자) 표시로 돌아왔어요~ ♪"));
                     break;
+                case "weather_refresh":
+                    TriggerWeatherRefresh();
+                    break;
                 case "lyric_retry":
                     if (!string.IsNullOrEmpty(nowPlayingTitle))
                     {
@@ -3063,6 +3087,19 @@ namespace MochiNotch
             {
                 pendingRebuildMenuFromBg = false;
                 RebuildContextMenu();
+            }
+            string weatherAlert = pendingWeatherAlertDetail;
+            if (!string.IsNullOrEmpty(weatherAlert))
+            {
+                pendingWeatherAlertDetail = null;
+                EnqueueHardwareEvent(HardwareEventKind.WeatherAlert, weatherAlert);
+                try
+                {
+                    if (trayIcon != null)
+                        trayIcon.ShowBalloonTip(7000, L("MochiNotch • Info Cuaca", "MochiNotch • Weather Info", "MochiNotch • 天気情報", "MochiNotch • 날씨 정보"), weatherAlert, ToolTipIcon.Info);
+                    System.Media.SystemSounds.Asterisk.Play();
+                }
+                catch { }
             }
 
             // Check cursor proximity & active File/Folder Drag Approach Detector!
@@ -4107,6 +4144,17 @@ namespace MochiNotch
                 {
                     // Cute animated mini equalizer bars + pastel heart on right
                     float eqRight = right - Px(18);
+                    if (weatherReady)
+                    {
+                        // Live weather temp (v1.12.12) left of the equalizer on the compact notch
+                        string weatherTxt = GetWeatherSymbolText() + " " + Math.Round(weatherTempC).ToString("0") + "°";
+                        using (Font wf = UiFont(8.5f, FontStyle.Bold))
+                        using (SolidBrush wb = new SolidBrush(WithAlpha(th.TextSecondary, alphaFactor)))
+                        {
+                            SizeF ws = g.MeasureString(weatherTxt, wf);
+                            g.DrawString(weatherTxt, wf, wb, eqRight - Px(30) - ws.Width - Px(7), midY - Px(6));
+                        }
+                    }
                     DrawMiniEqualizer(g, eqRight - Px(30), midY, Px(24), Px(14), th.Accent, alphaFactor);
 
                     float heartPulse = 1f + 0.14f * (float)Math.Sin(animTime * 4.2f);
@@ -5244,6 +5292,33 @@ namespace MochiNotch
                 g.FillPath(ob, op);
             }
 
+            RectangleF otaBtnR = new RectangleF(otaCardR.Right - Px(112), otaCardR.Y + Px(2.2f), Px(106), Px(20));
+
+            // Live weather segment at the left of the OTA bar (v1.12.12): symbol + temp + city,
+            // a small refresh button, then the version/OTA status text after it (ellipsis-clipped).
+            float verTextX = otaCardR.X + Px(10);
+            if (weatherReady)
+            {
+                string weatherTxt = GetWeatherSymbolText() + " " + Math.Round(weatherTempC).ToString("0") + "°"
+                    + (!string.IsNullOrEmpty(weatherCity) ? " • " + weatherCity : "")
+                    + " • " + GetWeatherConditionText();
+                using (Font wf = UiFont(7.8f, FontStyle.Bold))
+                using (SolidBrush wb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
+                {
+                    float maxW = Math.Max(Px(60), otaBtnR.X - verTextX - Px(30));
+                    using (StringFormat wFmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                    {
+                        g.DrawString(weatherTxt, wf, wb, new RectangleF(verTextX, otaCardR.Y + Px(5), maxW, Px(14)), wFmt);
+                    }
+                    SizeF ws = g.MeasureString(weatherTxt, wf);
+                    float usedW = Math.Min(ws.Width, maxW);
+                    RectangleF refreshR = new RectangleF(verTextX + usedW + Px(4), otaCardR.Y + Px(3), Px(18), Px(18));
+                    hitZones.Add(new HitZone("weather_refresh", refreshR));
+                    DrawActionButton(g, th, refreshR, "↻", hoveredZoneId == "weather_refresh", weatherIsFetching, alpha, 9f);
+                    verTextX = refreshR.Right + Px(7);
+                }
+            }
+
             string verStatus = otaUpdateAvailable
                 ? L("♥ Rilis Baru GitHub: v" + otaLatestVersion,
                     "♥ New GitHub Release: v" + otaLatestVersion,
@@ -5254,10 +5329,19 @@ namespace MochiNotch
             using (Font vf = UiFont(7.5f, FontStyle.Bold))
             using (SolidBrush vb = new SolidBrush(WithAlpha(otaUpdateAvailable ? th.Accent : th.TextSecondary, alpha)))
             {
-                g.DrawString(verStatus, vf, vb, otaCardR.X + Px(10), otaCardR.Y + Px(5));
+                if (weatherReady)
+                {
+                    using (StringFormat vFmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                    {
+                        float vMaxW = Math.Max(Px(20), otaBtnR.X - verTextX - Px(6));
+                        g.DrawString(verStatus, vf, vb, new RectangleF(verTextX, otaCardR.Y + Px(5), vMaxW, Px(14)), vFmt);
+                    }
+                }
+                else
+                {
+                    g.DrawString(verStatus, vf, vb, otaCardR.X + Px(10), otaCardR.Y + Px(5));
+                }
             }
-
-            RectangleF otaBtnR = new RectangleF(otaCardR.Right - Px(112), otaCardR.Y + Px(2.2f), Px(106), Px(20));
             hitZones.Add(new HitZone("btn_ota", otaBtnR));
             string otaBtnTxt;
             if (otaIsDownloading)
@@ -8590,7 +8674,8 @@ namespace MochiNotch
             bool isPositive = (kind == HardwareEventKind.ChargerPlugged ||
                                kind == HardwareEventKind.WifiConnected ||
                                kind == HardwareEventKind.BluetoothConnected ||
-                               kind == HardwareEventKind.CalendarReminder);
+                               kind == HardwareEventKind.CalendarReminder ||
+                               kind == HardwareEventKind.WeatherAlert);
 
             if (isPositive)
             {
@@ -8662,6 +8747,16 @@ namespace MochiNotch
                         ? detail
                         : L("Ada aktivitas terjadwal hari ini~ ♥", "Scheduled activity today~ ♥", "今日の予定があるよ~ ♥", "오늘 일정이 있어요~ ♥");
                     SpawnColoredBurst(activeHwEventColor, "✦", 8);
+                    break;
+
+                case HardwareEventKind.WeatherAlert:
+                    activeHwEventColor = Color.FromArgb(96, 165, 250);
+                    activeHwEventBadge = "☂";
+                    activeHwEventTitle = L("Info Cuaca MochiNotch", "MochiNotch Weather Info", "天気情報", "날씨 정보");
+                    activeHwEventSub = !string.IsNullOrEmpty(detail)
+                        ? detail
+                        : L("Cuaca berubah, cek tab Sistem yaa~ ☁", "Weather changed, check the System tab~ ☁", "天気が変わったよ~ システムタブを見てね ☁", "날씨가 바뀌었어요~ 시스템 탭을 확인하세요 ☁");
+                    SpawnColoredBurst(activeHwEventColor, "•", 6);
                     break;
             }
 
@@ -8923,6 +9018,24 @@ namespace MochiNotch
                     g.DrawLine(cp, calBox.X + cw * 0.72f, calBox.Y - Px(2.2f), calBox.X + cw * 0.72f, calBox.Y + Px(1.5f));
                     float dotR = Px(2.0f);
                     g.FillEllipse(dotB, cx - dotR, cy + ch * 0.14f - dotR, dotR * 2f, dotR * 2f);
+                }
+            }
+            else if (kind == HardwareEventKind.WeatherAlert)
+            {
+                // Cute cloud with rain drops
+                using (SolidBrush cloudB = new SolidBrush(WithAlpha(Color.White, alpha * 0.95f)))
+                using (Pen rainP = new Pen(WithAlpha(col, alpha * 0.95f), Px(1.6f)))
+                {
+                    rainP.StartCap = LineCap.Round;
+                    rainP.EndCap = LineCap.Round;
+                    g.FillEllipse(cloudB, cx - r * 0.62f, cy - r * 0.42f, r * 0.78f, r * 0.62f);
+                    g.FillEllipse(cloudB, cx - r * 0.18f, cy - r * 0.66f, r * 0.85f, r * 0.82f);
+                    g.FillEllipse(cloudB, cx + r * 0.22f, cy - r * 0.40f, r * 0.70f, r * 0.58f);
+                    g.FillRectangle(cloudB, cx - r * 0.62f, cy - r * 0.18f, r * 1.54f, r * 0.42f);
+                    float dropY = cy + r * 0.42f;
+                    g.DrawLine(rainP, cx - r * 0.42f, dropY, cx - r * 0.54f, dropY + r * 0.34f);
+                    g.DrawLine(rainP, cx, dropY, cx - r * 0.12f, dropY + r * 0.34f);
+                    g.DrawLine(rainP, cx + r * 0.42f, dropY, cx + r * 0.30f, dropY + r * 0.34f);
                 }
             }
         }
@@ -9857,6 +9970,309 @@ namespace MochiNotch
             }
 
             return connected;
+        }
+
+        // =========================================================================
+        // Live Weather Engine (v1.12.12): IP-based location + Open-Meteo (no API key),
+        // refreshed every 30 minutes. Alerts (rain soon / overcast) fire once per day per kind.
+        // =========================================================================
+
+        private void StartWeatherBackgroundThread()
+        {
+            weatherThread = new Thread(WeatherLoop);
+            weatherThread.IsBackground = true;
+            weatherThread.Start();
+        }
+
+        private void WeatherLoop()
+        {
+            for (int i = 0; i < 20 && !scannerStopping; i++)
+                Thread.Sleep(250); // first fetch ~5s after launch so startup stays snappy
+            while (!scannerStopping)
+            {
+                FetchWeatherOnce();
+                for (int s = 0; s < 1800 && !scannerStopping; s++)
+                    Thread.Sleep(1000); // refresh every 30 minutes in 1s slices (instant shutdown)
+            }
+        }
+
+        private void TriggerWeatherRefresh()
+        {
+            if (weatherIsFetching) return;
+            Thread t = new Thread(() => FetchWeatherOnce());
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private static string HttpGetStringWx(string url)
+        {
+            try
+            {
+                EnableTls12();
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.UserAgent = "MochiNotch-Weather/" + AppVersionString;
+                req.Accept = "application/json";
+                req.Timeout = 12000;
+                req.ReadWriteTimeout = 12000;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    return sr.ReadToEnd();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string WxJsonString(string json, string key)
+        {
+            Match m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\"([^\"]*)\"");
+            return m.Success ? m.Groups[1].Value : "";
+        }
+
+        private static bool WxJsonDouble(string json, string key, out double value)
+        {
+            value = 0.0;
+            Match m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)");
+            if (!m.Success) return false;
+            return double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+        }
+
+        private static List<double?> WxJsonNumberArray(string json, string key)
+        {
+            List<double?> result = new List<double?>();
+            Match m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\\[([^\\]]*)\\]");
+            if (!m.Success) return result;
+            string[] parts = m.Groups[1].Value.Split(',');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string tok = parts[i].Trim();
+                double v;
+                if (tok.Length == 0 || tok == "null") result.Add(null);
+                else if (double.TryParse(tok, NumberStyles.Float, CultureInfo.InvariantCulture, out v)) result.Add(v);
+                else result.Add(null);
+            }
+            return result;
+        }
+
+        private static List<int> WxJsonIntArray(string json, string key)
+        {
+            List<int> result = new List<int>();
+            Match m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\\[([^\\]]*)\\]");
+            if (!m.Success) return result;
+            string[] parts = m.Groups[1].Value.Split(',');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string tok = parts[i].Trim();
+                int v;
+                result.Add(int.TryParse(tok, out v) ? v : -1);
+            }
+            return result;
+        }
+
+        private static List<string> WxJsonStringArray(string json, string key)
+        {
+            List<string> result = new List<string>();
+            Match m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\\[([^\\]]*)\\]");
+            if (!m.Success) return result;
+            string[] parts = m.Groups[1].Value.Split(',');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string tok = parts[i].Trim();
+                if (tok.Length >= 2 && tok[0] == '"' && tok[tok.Length - 1] == '"')
+                    tok = tok.Substring(1, tok.Length - 2);
+                result.Add(tok);
+            }
+            return result;
+        }
+
+        private static bool IsRainWeatherCode(int code)
+        {
+            return code == 51 || code == 53 || code == 55 || code == 56 || code == 57 ||
+                   code == 61 || code == 63 || code == 65 || code == 66 || code == 67 ||
+                   code == 80 || code == 81 || code == 82 || code == 95 || code == 96 || code == 99;
+        }
+
+        private void TryUpdateWeatherLocation()
+        {
+            try
+            {
+                string json = HttpGetStringWx("https://ipwho.is/");
+                if (!string.IsNullOrEmpty(json) && Regex.IsMatch(json, "\"success\"\\s*:\\s*true"))
+                {
+                    double lat, lon;
+                    if (WxJsonDouble(json, "latitude", out lat) && WxJsonDouble(json, "longitude", out lon))
+                    {
+                        weatherLat = lat;
+                        weatherLon = lon;
+                        weatherHasLocation = true;
+                        weatherCity = WxJsonString(json, "city");
+                        weatherCountry = WxJsonString(json, "country");
+                        return;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                string json2 = HttpGetStringWx("https://get.geojs.io/v1/ip/geo.json");
+                if (!string.IsNullOrEmpty(json2))
+                {
+                    double lat, lon;
+                    string latS = WxJsonString(json2, "latitude");
+                    string lonS = WxJsonString(json2, "longitude");
+                    if (double.TryParse(latS, NumberStyles.Float, CultureInfo.InvariantCulture, out lat) &&
+                        double.TryParse(lonS, NumberStyles.Float, CultureInfo.InvariantCulture, out lon))
+                    {
+                        weatherLat = lat;
+                        weatherLon = lon;
+                        weatherHasLocation = true;
+                        weatherCity = WxJsonString(json2, "city");
+                        weatherCountry = WxJsonString(json2, "country_name");
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void FetchWeatherOnce()
+        {
+            if (weatherIsFetching) return;
+            weatherIsFetching = true;
+            try
+            {
+                if (!weatherHasLocation) TryUpdateWeatherLocation();
+                if (!weatherHasLocation) return;
+
+                string url = "https://api.open-meteo.com/v1/forecast?latitude=" + weatherLat.ToString("F4", CultureInfo.InvariantCulture)
+                    + "&longitude=" + weatherLon.ToString("F4", CultureInfo.InvariantCulture)
+                    + "&current=temperature_2m,weather_code,cloud_cover,is_day"
+                    + "&hourly=precipitation_probability,weather_code"
+                    + "&forecast_days=2&timezone=auto";
+                string json = HttpGetStringWx(url);
+                if (string.IsNullOrEmpty(json)) return;
+
+                double temp;
+                if (!WxJsonDouble(json, "temperature_2m", out temp)) return;
+                double codeD;
+                int code = WxJsonDouble(json, "weather_code", out codeD) ? (int)Math.Round(codeD) : -1;
+                double cloudD;
+                int cloud = WxJsonDouble(json, "cloud_cover", out cloudD) ? (int)Math.Round(cloudD) : -1;
+                double isDayD = 1.0;
+                WxJsonDouble(json, "is_day", out isDayD);
+
+                weatherTempC = (float)temp;
+                weatherCode = code;
+                weatherCloudCover = cloud;
+                weatherIsDay = isDayD > 0.5;
+
+                int maxProb = -1;
+                bool rainSoonCode = false;
+                try
+                {
+                    List<double?> probs = WxJsonNumberArray(json, "precipitation_probability");
+                    List<int> codes = WxJsonIntArray(json, "weather_code");
+                    List<string> times = WxJsonStringArray(json, "time");
+                    string curTime = WxJsonString(json, "time");
+                    int idx = 0;
+                    for (int i = 0; i < times.Count; i++)
+                    {
+                        if (times[i] == curTime) { idx = i; break; }
+                    }
+                    for (int k = idx; k < Math.Min(idx + 3, probs.Count); k++)
+                    {
+                        if (probs[k].HasValue) maxProb = Math.Max(maxProb, (int)Math.Round(probs[k].Value));
+                    }
+                    for (int k = idx; k < Math.Min(idx + 3, codes.Count); k++)
+                    {
+                        if (IsRainWeatherCode(codes[k])) rainSoonCode = true;
+                    }
+                }
+                catch
+                {
+                }
+                weatherRainProbNext3h = maxProb;
+                weatherReady = true;
+                EvaluateWeatherAlerts(rainSoonCode);
+            }
+            catch
+            {
+            }
+            finally
+            {
+                weatherIsFetching = false;
+            }
+        }
+
+        private void EvaluateWeatherAlerts(bool rainSoonCode)
+        {
+            if (!weatherReady) return;
+            string today = DateTime.Now.ToString("yyyy-MM-dd");
+            string citySuffix = !string.IsNullOrEmpty(weatherCity) ? (" • " + weatherCity) : "";
+
+            bool rainingNow = IsRainWeatherCode(weatherCode);
+            bool rainComing = rainingNow || rainSoonCode || weatherRainProbNext3h >= 60;
+            if (rainComing && lastWeatherRainAlertDay != today)
+            {
+                lastWeatherRainAlertDay = today;
+                if (rainingNow)
+                {
+                    pendingWeatherAlertDetail = L("Sedang hujan sekarang — hati-hati jalan licin~ ☂", "It's raining now — slippery roads, careful~ ☂", "現在雨が降っています — 足元に注意してね~ ☂", "현재 비가 내리고 있어요 — 미끄러운 길 조심하세요~ ☂") + citySuffix;
+                }
+                else
+                {
+                    int p = Math.Max(0, weatherRainProbNext3h);
+                    pendingWeatherAlertDetail = L(
+                        "Hujan diperkirakan dalam 1-3 jam (probabilitas " + p + "%) — bawa payung yaa~ ☂",
+                        "Rain expected within 1-3 hours (" + p + "%) — bring an umbrella~ ☂",
+                        "1〜3時間以内に雨の予報（確率" + p + "%）— 傘を持ってね~ ☂",
+                        "1~3시간 이내 비 예보 (확률 " + p + "%) — 우산을 챙기세요~ ☂") + citySuffix;
+                }
+                return;
+            }
+
+            bool cloudy = (weatherCode == 3) || weatherCloudCover >= 85;
+            if (cloudy && lastWeatherCloudAlertDay != today)
+            {
+                lastWeatherCloudAlertDay = today;
+                pendingWeatherAlertDetail = L(
+                    "Langit mendung (tutupan awan " + Math.Max(0, weatherCloudCover) + "%) — mungkin hujan, tetap waspada yaa~ ☁",
+                    "Overcast skies (cloud cover " + Math.Max(0, weatherCloudCover) + "%) — rain possible, stay alert~ ☁",
+                    "曇り空です（雲量" + Math.Max(0, weatherCloudCover) + "%）— 雨の可能性も、注意してね~ ☁",
+                    "흐린 하늘입니다 (구름량 " + Math.Max(0, weatherCloudCover) + "%) — 비가 올 수 있으니 조심하세요~ ☁") + citySuffix;
+            }
+        }
+
+        private string GetWeatherConditionText()
+        {
+            int c = weatherCode;
+            if (c == 0) return weatherIsDay ? L("Cerah", "Clear", "快晴", "맑음") : L("Malam Cerah", "Clear Night", "晴れた夜", "맑은 밤");
+            if (c == 1) return L("Cerah Berawan", "Mostly Clear", "ほぼ快晴", "대체로 맑음");
+            if (c == 2) return L("Berawan Sebagian", "Partly Cloudy", "ところにより曇り", "부분적 흐림");
+            if (c == 3) return L("Mendung", "Overcast", "曇り", "흐림");
+            if (c == 45 || c == 48) return L("Kabut", "Foggy", "霧", "안개");
+            if (c == 51 || c == 53 || c == 55 || c == 56 || c == 57) return L("Gerimis", "Drizzle", "霧雨", "이슬비");
+            if (c == 61 || c == 63 || c == 65 || c == 66 || c == 67) return L("Hujan", "Rain", "雨", "비");
+            if (c == 80 || c == 81 || c == 82) return L("Hujan Lokal", "Rain Showers", "にわか雨", "소나기");
+            if (c == 71 || c == 73 || c == 75 || c == 77 || c == 85 || c == 86) return L("Salju", "Snow", "雪", "눈");
+            if (c == 95 || c == 96 || c == 99) return L("Badai Petir", "Thunderstorm", "雷雨", "천둥번개");
+            return L("Berawan", "Cloudy", "曇り", "흐림");
+        }
+
+        private string GetWeatherSymbolText()
+        {
+            int c = weatherCode;
+            if (c == 0) return weatherIsDay ? "☀" : "☾";
+            if (c == 95 || c == 96 || c == 99) return "⚡";
+            if (c == 71 || c == 73 || c == 75 || c == 77 || c == 85 || c == 86) return "❄";
+            if (IsRainWeatherCode(c)) return "☂";
+            return "☁";
         }
 
         private void StartOtaBackgroundChecker()

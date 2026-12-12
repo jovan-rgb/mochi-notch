@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.12.11"
+let AppVersionString = "1.12.12"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -40,6 +40,7 @@ enum HardwareEventKind: Int {
     case bluetoothConnected = 5
     case bluetoothDisconnected = 6
     case calendarReminder = 7
+    case weatherAlert = 8
 }
 
 struct CalendarActivity: Codable {
@@ -426,6 +427,24 @@ final class MochiNotchController: NSObject {
     var otaDownloadPercent: Int = 0
     var pendingSpeechFromBg: String? = nil
     var pendingMenuRebuildFromBg: Bool = false
+
+    // Live weather (v1.12.12): IP-based location + Open-Meteo (no API key), refreshed every 30 min.
+    // Alerts fire once per day per kind (rain approaching / overcast) via pendingWeatherAlertDetail.
+    var weatherReady: Bool = false
+    var weatherIsFetching: Bool = false
+    var weatherTempC: CGFloat = 0
+    var weatherCode: Int = -1
+    var weatherCloudCover: Int = -1
+    var weatherRainProbNext3h: Int = -1
+    var weatherIsDay: Bool = true
+    var weatherCity: String = ""
+    var weatherCountry: String = ""
+    var pendingWeatherAlertDetail: String? = nil
+    var weatherLat: Double = 0
+    var weatherLon: Double = 0
+    var weatherHasLocation: Bool = false
+    var lastWeatherRainAlertDay: String = ""
+    var lastWeatherCloudAlertDay: String = ""
     let launchedAfterOta: Bool
 
     // Cached dashboard fonts (v1.12.4 smoothness fix): reused every frame instead of allocating
@@ -531,6 +550,7 @@ final class MochiNotchController: NSObject {
         startMediaAndTimelineScanner()
         startConnectivityWatcher()
         startOtaBackgroundChecker()
+        startWeatherBackgroundThread()
 
         frameTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             self?.onFrameTick()
@@ -1098,6 +1118,14 @@ final class MochiNotchController: NSObject {
             pendingMenuRebuildFromBg = false
             rebuildStatusMenu()
         }
+        if let wAlert = pendingWeatherAlertDetail {
+            pendingWeatherAlertDetail = nil
+            enqueueHardwareEvent(.weatherAlert, detail: wAlert)
+            sendMacNotification(
+                title: L("MochiNotch • Info Cuaca", "MochiNotch • Weather Info", "MochiNotch • 天気情報", "MochiNotch • 날씨 정보"),
+                body: wAlert
+            )
+        }
 
         // Dequeue Hardware Status Events (Charging Plug/Unplug, Wi-Fi Connect/Disconnect, Bluetooth Connect/Disconnect)
         var nextHw: (HardwareEventKind, String)? = nil
@@ -1499,6 +1527,8 @@ final class MochiNotchController: NSObject {
             preferRomanizedLyrics.toggle()
             saveSettings()
             rebuildStatusMenu()
+        case "weather_refresh":
+            triggerWeatherRefresh()
         case "lyric_retry":
             mediaLock.lock()
             let t = nowPlayingTitle
@@ -2723,6 +2753,173 @@ final class MochiNotchController: NSObject {
     }
 
     // MARK: - GitHub Releases OTA Auto-Updater (macOS .app Bundle Swap & Relaunch)
+    // MARK: - Live Weather Engine (v1.12.12): IP location + Open-Meteo, refreshed every 30 min
+    private func startWeatherBackgroundThread() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            Thread.sleep(forTimeInterval: 5.0)
+            while let self = self, !self.stoppingBg {
+                self.fetchWeatherOnce()
+                for _ in 0..<1800 {
+                    if self.stoppingBg { return }
+                    Thread.sleep(forTimeInterval: 1.0)
+                }
+            }
+        }
+    }
+
+    private func triggerWeatherRefresh() {
+        if weatherIsFetching { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in self?.fetchWeatherOnce() }
+    }
+
+    private func wxHttpJson(_ urlStr: String) -> [String: Any]? {
+        guard let url = URL(string: urlStr) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        req.setValue("MochiNotch-Weather/\(AppVersionString)", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let sem = DispatchSemaphore(value: 0)
+        var result: [String: Any]? = nil
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            if let data = data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                result = obj
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 15)
+        return result
+    }
+
+    private func isRainWeatherCode(_ code: Int) -> Bool {
+        return code == 51 || code == 53 || code == 55 || code == 56 || code == 57 ||
+               code == 61 || code == 63 || code == 65 || code == 66 || code == 67 ||
+               code == 80 || code == 81 || code == 82 || code == 95 || code == 96 || code == 99
+    }
+
+    private func tryUpdateWeatherLocation() {
+        if let j = wxHttpJson("https://ipwho.is/"),
+           (j["success"] as? Bool) == true,
+           let lat = (j["latitude"] as? NSNumber)?.doubleValue,
+           let lon = (j["longitude"] as? NSNumber)?.doubleValue {
+            weatherLat = lat
+            weatherLon = lon
+            weatherHasLocation = true
+            weatherCity = (j["city"] as? String) ?? ""
+            weatherCountry = (j["country"] as? String) ?? ""
+            return
+        }
+        if let j = wxHttpJson("https://get.geojs.io/v1/ip/geo.json"),
+           let latS = j["latitude"] as? String, let lonS = j["longitude"] as? String,
+           let lat = Double(latS), let lon = Double(lonS) {
+            weatherLat = lat
+            weatherLon = lon
+            weatherHasLocation = true
+            weatherCity = (j["city"] as? String) ?? ""
+            weatherCountry = (j["country_name"] as? String) ?? ""
+        }
+    }
+
+    private func fetchWeatherOnce() {
+        if weatherIsFetching { return }
+        weatherIsFetching = true
+        defer { weatherIsFetching = false }
+        if !weatherHasLocation { tryUpdateWeatherLocation() }
+        guard weatherHasLocation else { return }
+
+        let urlStr = String(format: "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,weather_code,cloud_cover,is_day&hourly=precipitation_probability,weather_code&forecast_days=2&timezone=auto", weatherLat, weatherLon)
+        guard let j = wxHttpJson(urlStr), let cur = j["current"] as? [String: Any],
+              let temp = (cur["temperature_2m"] as? NSNumber)?.doubleValue else { return }
+
+        weatherTempC = CGFloat(temp)
+        weatherCode = Int((cur["weather_code"] as? NSNumber)?.doubleValue ?? -1)
+        weatherCloudCover = Int((cur["cloud_cover"] as? NSNumber)?.doubleValue ?? -1)
+        weatherIsDay = ((cur["is_day"] as? NSNumber)?.doubleValue ?? 1) > 0.5
+
+        var maxProb = -1
+        var rainSoonCode = false
+        if let hourly = j["hourly"] as? [String: Any],
+           let times = hourly["time"] as? [String] {
+            let curTime = (cur["time"] as? String) ?? ""
+            var idx = 0
+            for (i, t) in times.enumerated() where t == curTime { idx = i; break }
+            if let probs = hourly["precipitation_probability"] as? [Any] {
+                for k in idx..<min(idx + 3, probs.count) {
+                    if let pn = probs[k] as? NSNumber {
+                        maxProb = max(maxProb, Int(pn.doubleValue.rounded()))
+                    }
+                }
+            }
+            if let codes = hourly["weather_code"] as? [Any] {
+                for k in idx..<min(idx + 3, codes.count) {
+                    if let cn = codes[k] as? NSNumber, isRainWeatherCode(Int(cn.doubleValue)) {
+                        rainSoonCode = true
+                    }
+                }
+            }
+        }
+        weatherRainProbNext3h = maxProb
+        weatherReady = true
+        evaluateWeatherAlerts(rainSoonCode: rainSoonCode)
+    }
+
+    private func evaluateWeatherAlerts(rainSoonCode: Bool) {
+        guard weatherReady else { return }
+        let today = isoDateString(Date())
+        let citySuffix = weatherCity.isEmpty ? "" : " • \(weatherCity)"
+
+        let rainingNow = isRainWeatherCode(weatherCode)
+        let rainComing = rainingNow || rainSoonCode || weatherRainProbNext3h >= 60
+        if rainComing && lastWeatherRainAlertDay != today {
+            lastWeatherRainAlertDay = today
+            if rainingNow {
+                pendingWeatherAlertDetail = L("Sedang hujan sekarang — hati-hati jalan licin~ ☂", "It's raining now — slippery roads, careful~ ☂", "現在雨が降っています — 足元に注意してね~ ☂", "현재 비가 내리고 있어요 — 미끄러운 길 조심하세요~ ☂") + citySuffix
+            } else {
+                let p = max(0, weatherRainProbNext3h)
+                pendingWeatherAlertDetail = L(
+                    "Hujan diperkirakan dalam 1-3 jam (probabilitas \(p)%) — bawa payung yaa~ ☂",
+                    "Rain expected within 1-3 hours (\(p)%) — bring an umbrella~ ☂",
+                    "1〜3時間以内に雨の予報（確率\(p)%）— 傘を持ってね~ ☂",
+                    "1~3시간 이내 비 예보 (확률 \(p)%) — 우산을 챙기세요~ ☂") + citySuffix
+            }
+            return
+        }
+
+        let cloudy = (weatherCode == 3) || weatherCloudCover >= 85
+        if cloudy && lastWeatherCloudAlertDay != today {
+            lastWeatherCloudAlertDay = today
+            let cc = max(0, weatherCloudCover)
+            pendingWeatherAlertDetail = L(
+                "Langit mendung (tutupan awan \(cc)%) — mungkin hujan, tetap waspada yaa~ ☁",
+                "Overcast skies (cloud cover \(cc)%) — rain possible, stay alert~ ☁",
+                "曇り空です（雲量\(cc)%）— 雨の可能性も、注意してね~ ☁",
+                "흐린 하늘입니다 (구름량 \(cc)%) — 비가 올 수 있으니 조심하세요~ ☁") + citySuffix
+        }
+    }
+
+    private func weatherConditionText() -> String {
+        let c = weatherCode
+        if c == 0 { return weatherIsDay ? L("Cerah", "Clear", "快晴", "맑음") : L("Malam Cerah", "Clear Night", "晴れた夜", "맑은 밤") }
+        if c == 1 { return L("Cerah Berawan", "Mostly Clear", "ほぼ快晴", "대체로 맑음") }
+        if c == 2 { return L("Berawan Sebagian", "Partly Cloudy", "ところにより曇り", "부분적 흐림") }
+        if c == 3 { return L("Mendung", "Overcast", "曇り", "흐림") }
+        if c == 45 || c == 48 { return L("Kabut", "Foggy", "霧", "안개") }
+        if c == 51 || c == 53 || c == 55 || c == 56 || c == 57 { return L("Gerimis", "Drizzle", "霧雨", "이슬비") }
+        if c == 61 || c == 63 || c == 65 || c == 66 || c == 67 { return L("Hujan", "Rain", "雨", "비") }
+        if c == 80 || c == 81 || c == 82 { return L("Hujan Lokal", "Rain Showers", "にわか雨", "소나기") }
+        if c == 71 || c == 73 || c == 75 || c == 77 || c == 85 || c == 86 { return L("Salju", "Snow", "雪", "눈") }
+        if c == 95 || c == 96 || c == 99 { return L("Badai Petir", "Thunderstorm", "雷雨", "천둥번개") }
+        return L("Berawan", "Cloudy", "曇り", "흐림")
+    }
+
+    private func weatherSymbolText() -> String {
+        let c = weatherCode
+        if c == 0 { return weatherIsDay ? "☀" : "☾" }
+        if c == 95 || c == 96 || c == 99 { return "⚡" }
+        if c == 71 || c == 73 || c == 75 || c == 77 || c == 85 || c == 86 { return "❄" }
+        if isRainWeatherCode(c) { return "☂" }
+        return "☁"
+    }
+
     private func startOtaBackgroundChecker() {
         DispatchQueue.global(qos: .background).async { [weak self] in
             Thread.sleep(forTimeInterval: 6.0)
@@ -3117,6 +3314,12 @@ final class MochiNotchController: NSObject {
             drawText(fStr, in: pill, font: ff, color: th.accent.withFactor(alpha), align: .center)
         } else {
             let eqRight = right - 16
+            if weatherReady {
+                // Live weather temp (v1.12.12) left of the equalizer on the compact notch
+                let weatherTxt = "\(weatherSymbolText()) \(Int(weatherTempC.rounded()))°"
+                let tw = measureText(weatherTxt, font: fontPetLevel).width
+                drawText(weatherTxt, in: CGRect(x: eqRight - 30 - tw - 6, y: midY - 7, width: tw + 4, height: 14), font: fontPetLevel, color: th.textSecondary.withFactor(alpha))
+            }
             drawMiniEqualizer(ctx: ctx, x: eqRight - 30, midY: midY, w: 24, maxH: 14, color: th.accent, alpha: alpha)
             drawText("♥", in: CGRect(x: eqRight - 4, y: 0, width: 14, height: h), font: NSFont.systemFont(ofSize: 10.5), color: th.accent.withFactor(alpha))
         }
@@ -3611,17 +3814,30 @@ final class MochiNotchController: NSObject {
             drawProgressBar(ctx: ctx, th: th, r: CGRect(x: cr.minX + 9, y: cr.maxY - 9.5, width: cr.width - 18, height: 5), value: frac, alpha: alpha)
         }
 
-        // Bottom OTA Update Bar
+        // Bottom OTA Update Bar (with live weather segment at its left, v1.12.12)
         let otaBar = CGRect(x: area.minX, y: area.minY + 74, width: area.width, height: 25)
         fillRoundRect(ctx, otaBar, radius: 10, fill: th.cardBg.withFactor(alpha))
+
+        let btnR = CGRect(x: otaBar.maxX - 102, y: otaBar.minY + 2, width: 98, height: 21)
+
+        var verX = otaBar.minX + 10
+        if weatherReady {
+            let weatherTxt = "\(weatherSymbolText()) \(Int(weatherTempC.rounded()))°" + (weatherCity.isEmpty ? "" : " • \(weatherCity)") + " • \(weatherConditionText())"
+            let ww = measureText(weatherTxt, font: fontPetLevel).width
+            let maxW = max(60, btnR.minX - verX - 30)
+            drawText(weatherTxt, in: CGRect(x: verX, y: otaBar.minY, width: maxW, height: otaBar.height), font: fontPetLevel, color: th.textPrimary.withFactor(alpha))
+            let refreshR = CGRect(x: verX + min(ww, maxW) + 4, y: otaBar.minY + 2, width: 18, height: 21)
+            hitZones.append(HitZone(id: "weather_refresh", rect: refreshR))
+            drawActionButton(ctx: ctx, th: th, r: refreshR, text: "↻", hover: hoveredZoneId == "weather_refresh", primary: weatherIsFetching, alpha: alpha, fontSize: 9.0)
+            verX = refreshR.maxX + 6
+        }
+
         let statusTxt = otaIsDownloading
             ? L("Mengunduh OTA macOS... \(otaDownloadPercent)%", "Downloading macOS OTA... \(otaDownloadPercent)%", "macOS OTAダウンロード中... \(otaDownloadPercent)%", "macOS OTA 다운로드 중... \(otaDownloadPercent)%")
             : (otaUpdateAvailable
                 ? L("♥ Rilis Baru v\(otaLatestVersion) Tersedia!", "♥ New Release v\(otaLatestVersion) Available!", "♥ 新リリース v\(otaLatestVersion) 公開中！", "♥ 새 버전 v\(otaLatestVersion) 출시!")
                 : "MochiNotch macOS v\(AppVersionString) • GitHub OTA")
-        drawText(statusTxt, in: CGRect(x: otaBar.minX + 10, y: otaBar.minY, width: otaBar.width - 118, height: otaBar.height), font: NSFont.systemFont(ofSize: 9.4, weight: .bold), color: (otaUpdateAvailable ? th.accent : th.textSecondary).withFactor(alpha))
-
-        let btnR = CGRect(x: otaBar.maxX - 102, y: otaBar.minY + 2, width: 98, height: 21)
+        drawText(statusTxt, in: CGRect(x: verX, y: otaBar.minY, width: max(20, btnR.minX - verX - 6), height: otaBar.height), font: NSFont.systemFont(ofSize: 9.4, weight: .bold), color: (otaUpdateAvailable ? th.accent : th.textSecondary).withFactor(alpha))
         hitZones.append(HitZone(id: "btn_ota", rect: btnR))
         let btnTxt = otaIsDownloading ? "\(otaDownloadPercent)%" : (otaUpdateAvailable ? "Update OTA ♥" : L("Cek Update", "Check OTA", "更新確認", "업데이트 확인"))
         drawActionButton(ctx: ctx, th: th, r: btnR, text: btnTxt, hover: hoveredZoneId == "btn_ota", primary: otaUpdateAvailable || otaIsDownloading, alpha: alpha, fontSize: 9.0)
@@ -3791,7 +4007,7 @@ final class MochiNotchController: NSObject {
         hwEventTimer = hwEventDurationSec
         hwEventElapsed = 0
 
-        let positive = (kind == .chargerPlugged || kind == .wifiConnected || kind == .bluetoothConnected || kind == .calendarReminder)
+        let positive = (kind == .chargerPlugged || kind == .wifiConnected || kind == .bluetoothConnected || kind == .calendarReminder || kind == .weatherAlert)
         if positive {
             happyTimer = 2.0
             triggerPetBounce(0.36)
@@ -3842,6 +4058,12 @@ final class MochiNotchController: NSObject {
             activeHwEventTitle = L("Agenda Hari Ini!", "Today's Agenda!", "今日の予定！", "오늘의 일정!")
             activeHwEventSub = detail.isEmpty ? L("Ada aktivitas terjadwal hari ini~ ♥", "Scheduled activity today~ ♥", "今日の予定があるよ~ ♥", "오늘 일정이 있어요~ ♥") : detail
             spawnColoredBurst(color: activeHwEventColor, symbol: "✦", count: 8)
+        case .weatherAlert:
+            activeHwEventColor = rgba(96, 165, 250)
+            activeHwEventBadge = "☂"
+            activeHwEventTitle = L("Info Cuaca MochiNotch", "MochiNotch Weather Info", "天気情報", "날씨 정보")
+            activeHwEventSub = detail.isEmpty ? L("Cuaca berubah, cek tab Sistem yaa~ ☁", "Weather changed, check the System tab~ ☁", "天気が変わったよ~ システムタブを見てね ☁", "날씨가 바뀌었어요~ 시스템 탭을 확인하세요 ☁") : detail
+            spawnColoredBurst(color: activeHwEventColor, symbol: "•", count: 6)
         case .none:
             break
         }
@@ -4030,6 +4252,24 @@ final class MochiNotchController: NSObject {
             ctx.strokePath()
             ctx.setFillColor(rgba(255, 255, 255, 0.96 * alpha).cgColor)
             ctx.fillEllipse(in: CGRect(x: cx - 2.0, y: cy + ch * 0.14 - 2.0, width: 4.0, height: 4.0))
+        } else if kind == .weatherAlert {
+            // Cute cloud with rain drops
+            ctx.setFillColor(rgba(255, 255, 255, 0.95 * alpha).cgColor)
+            ctx.fillEllipse(in: CGRect(x: cx - r * 0.62, y: cy - r * 0.42, width: r * 0.78, height: r * 0.62))
+            ctx.fillEllipse(in: CGRect(x: cx - r * 0.18, y: cy - r * 0.66, width: r * 0.85, height: r * 0.82))
+            ctx.fillEllipse(in: CGRect(x: cx + r * 0.22, y: cy - r * 0.40, width: r * 0.70, height: r * 0.58))
+            ctx.fill(CGRect(x: cx - r * 0.62, y: cy - r * 0.18, width: r * 1.54, height: r * 0.42))
+            ctx.setStrokeColor(col.withFactor(alpha * 0.95).cgColor)
+            ctx.setLineWidth(1.6)
+            ctx.setLineCap(.round)
+            let dropY = cy + r * 0.42
+            ctx.move(to: CGPoint(x: cx - r * 0.42, y: dropY))
+            ctx.addLine(to: CGPoint(x: cx - r * 0.54, y: dropY + r * 0.34))
+            ctx.move(to: CGPoint(x: cx, y: dropY))
+            ctx.addLine(to: CGPoint(x: cx - r * 0.12, y: dropY + r * 0.34))
+            ctx.move(to: CGPoint(x: cx + r * 0.42, y: dropY))
+            ctx.addLine(to: CGPoint(x: cx + r * 0.30, y: dropY + r * 0.34))
+            ctx.strokePath()
         }
         ctx.restoreGState()
     }
