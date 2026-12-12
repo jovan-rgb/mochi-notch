@@ -14,7 +14,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch Setup Installer")]
 [assembly: AssemblyDescription("Installer & Uninstaller for MochiNotch Cute Windows Notch")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.8.0")]
+[assembly: AssemblyVersion("1.12.9.0")]
 
 namespace MochiNotchSetup
 {
@@ -22,7 +22,7 @@ namespace MochiNotchSetup
     {
         public const string AppId = "MochiNotch";
         public const string AppDisplayName = "MochiNotch - Cute Windows Notch";
-        public const string AppVersion = "1.12.8";
+        public const string AppVersion = "1.12.9";
         public const string AppPublisher = "MochiNotch";
         public const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MochiNotch";
         public const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -454,6 +454,48 @@ namespace MochiNotchSetup
             }
         }
 
+        // Japanese UI font (v1.12.9): "Segoe UI" has no kanji glyphs, so in Japanese mode use
+        // Meiryo (falling back to Yu Gothic UI / MS PGothic / Segoe UI) for consistent rendering.
+        private static string japaneseFontFamilyCache = null;
+        private static bool japaneseFontResolved = false;
+
+        private static string ResolveJapaneseFontFamily()
+        {
+            if (japaneseFontResolved) return japaneseFontFamilyCache;
+            japaneseFontResolved = true;
+            japaneseFontFamilyCache = "Segoe UI";
+            try
+            {
+                string[] preferred = new string[] { "Meiryo", "Yu Gothic UI", "MS PGothic", "MS Gothic" };
+                foreach (FontFamily ff in FontFamily.Families)
+                {
+                    foreach (string pref in preferred)
+                    {
+                        if (string.Equals(ff.Name, pref, StringComparison.OrdinalIgnoreCase))
+                        {
+                            japaneseFontFamilyCache = ff.Name;
+                            return japaneseFontFamilyCache;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return japaneseFontFamilyCache;
+        }
+
+        private Font UiFont(float size)
+        {
+            return UiFont(size, FontStyle.Regular);
+        }
+
+        private Font UiFont(float size, FontStyle style)
+        {
+            string family = (langIndex == 2) ? ResolveJapaneseFontFamily() : "Segoe UI";
+            return new Font(family, size, style, GraphicsUnit.Point);
+        }
+
         public MochiSetupForm()
         {
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
@@ -502,7 +544,7 @@ namespace MochiNotchSetup
             cmbLang = new ComboBox
             {
                 DropDownStyle = ComboBoxStyle.DropDownList,
-                Font = new Font("Segoe UI", 8.2f, FontStyle.Bold),
+                Font = UiFont(8.2f, FontStyle.Bold),
                 BackColor = Color.FromArgb(36, 29, 50),
                 ForeColor = Color.FromArgb(255, 210, 228),
                 FlatStyle = FlatStyle.Flat,
@@ -520,7 +562,7 @@ namespace MochiNotchSetup
 
             lblDir = new Label
             {
-                Font = new Font("Segoe UI", 9.0f, FontStyle.Bold),
+                Font = UiFont(9.0f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(255, 160, 198),
                 Bounds = new Rectangle(PxI(24), PxI(118), PxI(412), PxI(20))
             };
@@ -529,7 +571,7 @@ namespace MochiNotchSetup
             txtPath = new TextBox
             {
                 Text = SetupEngine.GetInstalledDir() ?? SetupEngine.GetDefaultInstallDir(),
-                Font = new Font("Segoe UI", 9.0f),
+                Font = UiFont(9.0f),
                 BackColor = Color.FromArgb(36, 29, 50),
                 ForeColor = Color.FromArgb(255, 245, 250),
                 BorderStyle = BorderStyle.FixedSingle,
@@ -551,7 +593,7 @@ namespace MochiNotchSetup
 
             lblStatus = new Label
             {
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Regular),
+                Font = UiFont(8.5f, FontStyle.Regular),
                 ForeColor = Color.FromArgb(195, 175, 195),
                 Bounds = new Rectangle(PxI(24), PxI(293), PxI(412), PxI(20))
             };
@@ -559,7 +601,7 @@ namespace MochiNotchSetup
 
             btnInstall = new Button
             {
-                Font = new Font("Segoe UI", 10.0f, FontStyle.Bold),
+                Font = UiFont(10.0f, FontStyle.Bold),
                 BackColor = Color.FromArgb(255, 132, 182),
                 ForeColor = Color.FromArgb(24, 16, 28),
                 FlatStyle = FlatStyle.Flat,
@@ -572,7 +614,7 @@ namespace MochiNotchSetup
 
             btnUninstall = new Button
             {
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                Font = UiFont(9.5f, FontStyle.Bold),
                 BackColor = Color.FromArgb(46, 36, 62),
                 ForeColor = Color.FromArgb(255, 190, 212),
                 FlatStyle = FlatStyle.Flat,
@@ -621,7 +663,7 @@ namespace MochiNotchSetup
             {
                 Text = text,
                 Checked = isChecked,
-                Font = new Font("Segoe UI", 9.0f),
+                Font = UiFont(9.0f),
                 ForeColor = Color.FromArgb(248, 238, 245),
                 Bounds = new Rectangle(PxI(26), y, PxI(410), PxI(24))
             };
@@ -684,8 +726,8 @@ namespace MochiNotchSetup
                 g.DrawArc(mouthP, cx, cy + r * 0.05f, r * 0.20f, r * 0.18f, 5, 165);
             }
 
-            using (Font tf = new Font("Segoe UI", 13.0f, FontStyle.Bold))
-            using (Font sf = new Font("Segoe UI", 8.2f, FontStyle.Regular))
+            using (Font tf = UiFont(13.0f, FontStyle.Bold))
+            using (Font sf = UiFont(8.2f, FontStyle.Regular))
             using (SolidBrush tb = new SolidBrush(Color.FromArgb(255, 246, 250)))
             using (SolidBrush sb = new SolidBrush(Color.FromArgb(255, 152, 192)))
             {

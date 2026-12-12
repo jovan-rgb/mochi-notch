@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.8.0")]
+[assembly: AssemblyVersion("1.12.9.0")]
 
 namespace MochiNotch
 {
@@ -702,6 +702,49 @@ namespace MochiNotch
         private Font fontSpeech;
         private Font fontTabBar;
 
+        // Japanese UI font (v1.12.9): "Segoe UI" has no kanji glyphs, so Windows substituted
+        // inconsistent fallback fonts for Japanese text. In Japanese mode use Meiryo
+        // (clear at small sizes), falling back to Yu Gothic UI / MS PGothic / Segoe UI if unavailable.
+        private static string japaneseFontFamilyCache = null;
+        private static bool japaneseFontResolved = false;
+
+        private static string ResolveJapaneseFontFamily()
+        {
+            if (japaneseFontResolved) return japaneseFontFamilyCache;
+            japaneseFontResolved = true;
+            japaneseFontFamilyCache = "Segoe UI";
+            try
+            {
+                string[] preferred = new string[] { "Meiryo", "Yu Gothic UI", "MS PGothic", "MS Gothic" };
+                foreach (FontFamily ff in FontFamily.Families)
+                {
+                    foreach (string pref in preferred)
+                    {
+                        if (string.Equals(ff.Name, pref, StringComparison.OrdinalIgnoreCase))
+                        {
+                            japaneseFontFamilyCache = ff.Name;
+                            return japaneseFontFamilyCache;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return japaneseFontFamilyCache;
+        }
+
+        private Font UiFont(float size)
+        {
+            return UiFont(size, FontStyle.Regular);
+        }
+
+        private Font UiFont(float size, FontStyle style)
+        {
+            string family = (langIndex == 2) ? ResolveJapaneseFontFamily() : "Segoe UI";
+            return new Font(family, size, style, GraphicsUnit.Point);
+        }
+
         // Positioning
         private int screenIndex = 0;
         private int horizontalOffset = 0;
@@ -812,7 +855,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.8";
+        public const string AppVersionString = "1.12.9";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -1022,10 +1065,8 @@ namespace MochiNotch
             canvasW = PxI(508);
             canvasH = PxI(264);
             surfaceBmp = new Bitmap(canvasW, canvasH, PixelFormat.Format32bppArgb);
-            fontPetName = new Font("Segoe UI", 9.5f, FontStyle.Bold, GraphicsUnit.Point);
-            fontPetLevel = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point);
-            fontSpeech = new Font("Segoe UI", 8.3f, FontStyle.Regular, GraphicsUnit.Point);
-            fontTabBar = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point);
+            // Cached dashboard fonts are created after LoadUserSettings() below, so Japanese
+            // mode (langIndex == 2 from the registry) resolves to Meiryo correctly.
 
             themes = new NotchTheme[]
             {
@@ -1095,6 +1136,10 @@ namespace MochiNotch
             Text = "MochiNotch";
 
             LoadUserSettings();
+            fontPetName = UiFont(9.5f, FontStyle.Bold);
+            fontPetLevel = UiFont(8.0f, FontStyle.Bold);
+            fontSpeech = UiFont(8.3f, FontStyle.Regular);
+            fontTabBar = UiFont(7.3f, FontStyle.Bold);
             SyncWindowsStartupRegistration();
             LoadCalendarActivities();
             LoadCustomIcon();
@@ -3924,14 +3969,14 @@ namespace MochiNotch
 
             // Center-Left: Live Clock + calendar date under it (v1.12.6)
             string timeStr = DateTime.Now.ToString("HH:mm");
-            using (Font timeFont = new Font("Segoe UI", 10.2f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font timeFont = UiFont(10.2f, FontStyle.Bold))
             using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alphaFactor)))
             {
                 SizeF ts = g.MeasureString(timeStr, timeFont);
                 float tx = left + Px(52);
                 float timeY = midY - ts.Height * 0.5f - Px(6f);
                 g.DrawString(timeStr, timeFont, tb, tx, timeY);
-                using (Font dateFont = new Font("Segoe UI", 7.2f, FontStyle.Regular, GraphicsUnit.Point))
+                using (Font dateFont = UiFont(7.2f, FontStyle.Regular))
                 using (SolidBrush db = new SolidBrush(WithAlpha(th.TextSecondary, alphaFactor * 0.92f)))
                 {
                     g.DrawString(GetCompactDateString(), dateFont, db, tx + Px(1f), timeY + ts.Height + Px(1f));
@@ -3944,7 +3989,7 @@ namespace MochiNotch
                     string hint = (!string.IsNullOrEmpty(npTitle) && IsAudioCurrentlyPlaying())
                         ? ("♪ " + npTitle)
                         : L("Klik aku ♥", "Click me ♥", "クリック ♥", "클릭해줘 ♥");
-                    using (Font hf = new Font("Segoe UI", 8.2f, FontStyle.Bold, GraphicsUnit.Point))
+                    using (Font hf = UiFont(8.2f, FontStyle.Bold))
                     {
                         SizeF hs = g.MeasureString(hint, hf);
                         float maxPillW = Math.Max(Px(80), right - (tx + ts.Width + Px(14)) - Px(14));
@@ -3971,7 +4016,7 @@ namespace MochiNotch
                 {
                     // Pomodoro mini pill on compact notch with cute vector tomato!
                     string pStr = string.Format("{0:00}:{1:00}", pomoRemainSec / 60, pomoRemainSec % 60);
-                    using (Font pf = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point))
+                    using (Font pf = UiFont(8.5f, FontStyle.Bold))
                     {
                         SizeF ps = g.MeasureString(pStr, pf);
                         float pillW = ps.Width + Px(26);
@@ -4011,7 +4056,7 @@ namespace MochiNotch
                     RectangleF clipBox = new RectangleF(pill.X + Px(7), pill.Y, pill.Width - Px(14), pill.Height);
                     Region prevClip = g.Clip;
                     g.SetClip(clipBox, CombineMode.Intersect);
-                    using (Font lf = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
+                    using (Font lf = UiFont(8.0f, FontStyle.Bold))
                     using (SolidBrush lb = new SolidBrush(WithAlpha(th.Accent, lineAlpha)))
                     {
                         SizeF ls = g.MeasureString(miniLine, lf);
@@ -4036,7 +4081,7 @@ namespace MochiNotch
                 {
                     // Temporary dropped files badge on compact notch!
                     string fStr = droppedFiles.Count + L(" File", " Files", " 個", "개");
-                    using (Font ff = new Font("Segoe UI", 8.3f, FontStyle.Bold, GraphicsUnit.Point))
+                    using (Font ff = UiFont(8.3f, FontStyle.Bold))
                     {
                         SizeF fs = g.MeasureString(fStr, ff);
                         float pillW = fs.Width + Px(26);
@@ -4058,7 +4103,7 @@ namespace MochiNotch
                     DrawMiniEqualizer(g, eqRight - Px(30), midY, Px(24), Px(14), th.Accent, alphaFactor);
 
                     float heartPulse = 1f + 0.14f * (float)Math.Sin(animTime * 4.2f);
-                    using (Font heartF = new Font("Segoe UI Symbol", 8.5f * heartPulse, FontStyle.Regular, GraphicsUnit.Point))
+                    using (Font heartF = new Font("Segoe UI Symbol", 8.5f * heartPulse, FontStyle.Regular))
                     using (SolidBrush hb = new SolidBrush(WithAlpha(th.Accent, alphaFactor)))
                     {
                         g.DrawString("♥", heartF, hb, eqRight - Px(4), midY - Px(8));
@@ -4163,8 +4208,8 @@ namespace MochiNotch
                     g.DrawPath(bpen, bp);
                 }
                 DrawHardwareEventVectorIcon(g, activeHwEventKind, bubbleRect.X + Px(20), bubbleRect.Y + bubbleRect.Height * 0.5f, Px(12.5f), activeHwEventColor, hwEventElapsed, alpha);
-                using (Font tf = new Font("Segoe UI", 8.1f, FontStyle.Bold, GraphicsUnit.Point))
-                using (Font sf = new Font("Segoe UI", 7.1f, FontStyle.Regular, GraphicsUnit.Point))
+                using (Font tf = UiFont(8.1f, FontStyle.Bold))
+                using (Font sf = UiFont(7.1f, FontStyle.Regular))
                 using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 using (SolidBrush sb = new SolidBrush(WithAlpha(activeHwEventColor, alpha)))
                 {
@@ -4401,7 +4446,7 @@ namespace MochiNotch
             }
 
             float hdrMaxW = Math.Max(Px(50), curRight - area.X - Px(4));
-            using (Font hf = new Font("Segoe UI", 7.6f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font hf = UiFont(7.6f, FontStyle.Bold))
             using (SolidBrush hb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
             {
                 StringFormat hFmt = new StringFormat
@@ -4439,8 +4484,8 @@ namespace MochiNotch
 
             if (string.IsNullOrEmpty(curTitle))
             {
-                using (Font mf = new Font("Segoe UI", 8.4f, FontStyle.Bold, GraphicsUnit.Point))
-                using (Font sf = new Font("Segoe UI", 7.3f, FontStyle.Regular, GraphicsUnit.Point))
+                using (Font mf = UiFont(8.4f, FontStyle.Bold))
+                using (Font sf = UiFont(7.3f, FontStyle.Regular))
                 using (SolidBrush mb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 using (SolidBrush subB = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
                 {
@@ -4463,7 +4508,7 @@ namespace MochiNotch
             if (lyricsIsFetching)
             {
                 string dots = new string('.', 1 + ((int)(animTime * 3.5f) % 3));
-                using (Font mf = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font mf = UiFont(8.5f, FontStyle.Bold))
                 using (SolidBrush mb = new SolidBrush(WithAlpha(th.Accent, alpha)))
                 {
                     g.DrawString(L(
@@ -4478,7 +4523,7 @@ namespace MochiNotch
 
             if (lyricsIsInstrumental)
             {
-                using (Font mf = new Font("Segoe UI", 8.6f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font mf = UiFont(8.6f, FontStyle.Bold))
                 using (SolidBrush mb = new SolidBrush(WithAlpha(th.Accent, alpha)))
                 {
                     g.DrawString(L(
@@ -4493,8 +4538,8 @@ namespace MochiNotch
 
             if (lyricsNotFound || totalLines == 0)
             {
-                using (Font mf = new Font("Segoe UI", 8.2f, FontStyle.Bold, GraphicsUnit.Point))
-                using (Font sf = new Font("Segoe UI", 7.2f, FontStyle.Regular, GraphicsUnit.Point))
+                using (Font mf = UiFont(8.2f, FontStyle.Bold))
+                using (Font sf = UiFont(7.2f, FontStyle.Regular))
                 using (SolidBrush mb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 using (SolidBrush subB = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
                 {
@@ -4537,7 +4582,7 @@ namespace MochiNotch
             if (!string.IsNullOrEmpty(topStageLine))
             {
                 float topAlpha = !string.IsNullOrEmpty(currentOrigSubText) ? 0.72f : 0.44f;
-                using (Font pf = new Font("Segoe UI", 7.5f, FontStyle.Regular, GraphicsUnit.Point))
+                using (Font pf = UiFont(7.5f, FontStyle.Regular))
                 using (SolidBrush pb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * topAlpha)))
                 {
                     RectangleF prevR = new RectangleF(innerPadX, stage.Y + Px(4) + slideOffsetPx * 0.5f, innerPadW, Px(18));
@@ -4550,7 +4595,7 @@ namespace MochiNotch
             RectangleF curClip = new RectangleF(innerPadX, stage.Y + Px(24), innerPadW, Px(26));
             Region midClipSave = g.Clip;
             g.SetClip(curClip, CombineMode.Intersect);
-            using (Font cf = new Font("Segoe UI", 9.3f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font cf = UiFont(9.3f, FontStyle.Bold))
             using (SolidBrush cb = new SolidBrush(WithAlpha(th.Accent, alpha * (0.45f + 0.55f * easeSlide))))
             {
                 SizeF cs = g.MeasureString(activeDisp, cf);
@@ -4574,7 +4619,7 @@ namespace MochiNotch
             // 3. Upcoming next lyric line (bottom, preview)
             if (!string.IsNullOrEmpty(nextLyricText))
             {
-                using (Font nf = new Font("Segoe UI", 7.6f, FontStyle.Regular, GraphicsUnit.Point))
+                using (Font nf = UiFont(7.6f, FontStyle.Regular))
                 using (SolidBrush nb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * 0.66f)))
                 {
                     RectangleF nextR = new RectangleF(innerPadX, stage.Y + Px(52) + slideOffsetPx * 0.6f, innerPadW, Px(18));
@@ -4585,7 +4630,7 @@ namespace MochiNotch
             // Tiny "~Est" corner badge if plain unsynced lyrics fallback is active
             if (!lyricsIsSynced && totalLines > 0)
             {
-                using (Font ef = new Font("Segoe UI", 6.4f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font ef = UiFont(6.4f, FontStyle.Bold))
                 using (SolidBrush eb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * 0.55f)))
                 {
                     g.DrawString("~Auto", ef, eb, stage.Right - Px(34), stage.Y + Px(4));
@@ -4620,8 +4665,8 @@ namespace MochiNotch
                 float iconCY = area.Y + area.Height * 0.5f;
                 DrawFolderVector(g, iconCX, iconCY, Px(15f), th.Accent, alpha);
 
-                using (Font titleF = new Font("Segoe UI", 8.8f, FontStyle.Bold, GraphicsUnit.Point))
-                using (Font subF = new Font("Segoe UI", 7.4f, FontStyle.Regular, GraphicsUnit.Point))
+                using (Font titleF = UiFont(8.8f, FontStyle.Bold))
+                using (Font subF = UiFont(7.4f, FontStyle.Regular))
                 using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
                 {
@@ -4656,7 +4701,7 @@ namespace MochiNotch
             if (droppedFiles.Count > 4)
                 countInfo += string.Format(" ({0}/{1})", shelfScrollRow + 1, Math.Max(1, (droppedFiles.Count + 1) / 2 - 1));
 
-            using (Font cf = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font cf = UiFont(8.0f, FontStyle.Bold))
             using (SolidBrush cb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             {
                 g.DrawString(countInfo, cf, cb, area.X + Px(19), area.Y + Px(3));
@@ -4756,8 +4801,8 @@ namespace MochiNotch
                 // File Name & File Size
                 float txtX = icoX + icoSize + Px(6);
                 float txtW = Math.Max(Px(30), rmR.X - txtX - Px(4));
-                using (Font nf = new Font("Segoe UI", 7.6f, FontStyle.Bold, GraphicsUnit.Point))
-                using (Font sf = new Font("Segoe UI", 6.7f, FontStyle.Regular, GraphicsUnit.Point))
+                using (Font nf = UiFont(7.6f, FontStyle.Bold))
+                using (Font sf = UiFont(6.7f, FontStyle.Regular))
                 using (SolidBrush nb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
                 {
@@ -4803,7 +4848,7 @@ namespace MochiNotch
             if (incomingPreviewItems.Count == 0)
             {
                 DrawFolderVector(g, area.X + Px(36), area.Y + area.Height * 0.5f, Px(15f), th.Accent, alpha);
-                using (Font tf = new Font("Segoe UI", 9.2f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font tf = UiFont(9.2f, FontStyle.Bold))
                 using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 {
                     g.DrawString(L(
@@ -4823,7 +4868,7 @@ namespace MochiNotch
                 "▼ ドロップ検出: " + incomingTotalCount + " 件" + szPart + " — 離して保管！",
                 "▼ 드롭 감지됨: " + incomingTotalCount + "개 항목" + szPart + " — 놓아서 보관!");
 
-            using (Font hf = new Font("Segoe UI", 7.8f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font hf = UiFont(7.8f, FontStyle.Bold))
             using (SolidBrush hb = new SolidBrush(WithAlpha(th.Accent, alpha)))
             {
                 StringFormat hFmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
@@ -4877,8 +4922,8 @@ namespace MochiNotch
                     subLine += "  (+" + (incomingTotalCount - 4) + L(" lagi", " more", " 他", " 외") + ")";
                 }
 
-                using (Font nf = new Font("Segoe UI", 7.4f, FontStyle.Bold, GraphicsUnit.Point))
-                using (Font sf = new Font("Segoe UI", 6.6f, FontStyle.Regular, GraphicsUnit.Point))
+                using (Font nf = UiFont(7.4f, FontStyle.Bold))
+                using (Font sf = UiFont(6.6f, FontStyle.Regular))
                 using (SolidBrush nb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 using (SolidBrush sb = new SolidBrush(WithAlpha(th.Accent, alpha * 0.92f)))
                 {
@@ -4964,7 +5009,7 @@ namespace MochiNotch
                 RectangleF titleClipRect = new RectangleF(npLeft, musicCard.Y + Px(8), npWidth, Px(17));
                 Region prevClip = g.Clip;
                 g.SetClip(titleClipRect, CombineMode.Intersect);
-                using (Font tf = new Font("Segoe UI", 8.4f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font tf = UiFont(8.4f, FontStyle.Bold))
                 using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 {
                     SizeF tSize = g.MeasureString(curTitle, tf);
@@ -4997,7 +5042,7 @@ namespace MochiNotch
                         ? L("Dijeda", "Paused", "一時停止", "일시정지")
                         : (curArtist + L(" (Dijeda)", " (Paused)", " (一時停止)", " (일시정지)")));
                 }
-                using (Font af = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font af = UiFont(7.3f, FontStyle.Bold))
                 using (SolidBrush ab = new SolidBrush(WithAlpha(trackActivelyPlaying ? th.Accent : th.TextSecondary, alpha)))
                 {
                     StringFormat aFmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
@@ -5009,8 +5054,8 @@ namespace MochiNotch
             else
             {
                 string dayDate = DateTime.Now.ToString("HH:mm • dd MMM");
-                using (Font df = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point))
-                using (Font subF = new Font("Segoe UI", 7.1f, FontStyle.Regular, GraphicsUnit.Point))
+                using (Font df = UiFont(8.5f, FontStyle.Bold))
+                using (Font subF = UiFont(7.1f, FontStyle.Regular))
                 using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
                 {
@@ -5044,7 +5089,7 @@ namespace MochiNotch
             }
 
             // Affection heart progress bar
-            using (Font cf = new Font("Segoe UI", 7.8f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font cf = UiFont(7.8f, FontStyle.Bold))
             using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
             {
                 string affTitle = L("Kasih Sayang ♥ ", "Affection ♥ ", "仲良し度 ♥ ", "호감도 ♥ ") + affectionPoints + "%";
@@ -5079,8 +5124,8 @@ namespace MochiNotch
                     : L("Fokus", "Focus", "集中", "집중");
 
             string clock = string.Format("{0:00}:{1:00}", pomoRemainSec / 60, pomoRemainSec % 60);
-            using (Font bigF = new Font("Segoe UI", 20f, FontStyle.Bold, GraphicsUnit.Point))
-            using (Font subF = new Font("Segoe UI", 8.3f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font bigF = UiFont(20f, FontStyle.Bold))
+            using (Font subF = UiFont(8.3f, FontStyle.Bold))
             using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             using (SolidBrush ab = new SolidBrush(WithAlpha(th.Accent, alpha)))
             {
@@ -5199,7 +5244,7 @@ namespace MochiNotch
                     "♥ 새 릴리스: v" + otaLatestVersion)
                 : ("MochiNotch v" + AppVersionString + (otaCheckedOnce ? L(" • Terbaru ♥", " • Up to date ♥", " • 最新 ♥", " • 최신 ♥") : " • GitHub OTA"));
 
-            using (Font vf = new Font("Segoe UI", 7.5f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font vf = UiFont(7.5f, FontStyle.Bold))
             using (SolidBrush vb = new SolidBrush(WithAlpha(otaUpdateAvailable ? th.Accent : th.TextSecondary, alpha)))
             {
                 g.DrawString(verStatus, vf, vb, otaCardR.X + Px(10), otaCardR.Y + Px(5));
@@ -5230,7 +5275,7 @@ namespace MochiNotch
 
             float padX = card.X + Px(9);
             float innerW = card.Width - Px(18);
-            using (Font lf = new Font("Segoe UI", 7.4f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font lf = UiFont(7.4f, FontStyle.Bold))
             using (SolidBrush lb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
             using (SolidBrush vb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             {
@@ -5272,7 +5317,7 @@ namespace MochiNotch
             if (id == "btn_ota")
             {
                 string otaShort = otaIsDownloading ? (otaDownloadPercent + "%") : "OTA";
-                using (Font of = new Font("Segoe UI", 7.1f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font of = UiFont(7.1f, FontStyle.Bold))
                 using (SolidBrush ob = new SolidBrush(WithAlpha(th.Accent, alpha)))
                 {
                     StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
@@ -5281,7 +5326,7 @@ namespace MochiNotch
             }
             else if (id == "btn_lang")
             {
-                using (Font lf = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font lf = UiFont(7.3f, FontStyle.Bold))
                 using (SolidBrush lb = new SolidBrush(fg))
                 {
                     StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
@@ -5448,7 +5493,7 @@ namespace MochiNotch
             using (GraphicsPath p = BuildRoundRect(r, Px(9)))
             using (SolidBrush b = new SolidBrush(WithAlpha(bg, alpha)))
             using (Pen border = new Pen(WithAlpha(th.Accent, alpha * (hover ? 0.65f : 0.22f)), Px(1f)))
-            using (Font f = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font f = UiFont(8.0f, FontStyle.Bold))
             using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             {
                 g.FillPath(b, p);
@@ -5531,7 +5576,7 @@ namespace MochiNotch
             using (GraphicsPath p = BuildRoundRect(r, Px(9)))
             using (SolidBrush b = new SolidBrush(WithAlpha(bg, primaryAccent ? alpha * 0.94f : alpha)))
             using (Pen border = new Pen(WithAlpha(th.Accent, alpha * (hover ? 0.65f : 0.22f)), Px(1f)))
-            using (Font f = new Font("Segoe UI", ptSize, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font f = UiFont(ptSize, FontStyle.Bold))
             using (SolidBrush tb = new SolidBrush(WithAlpha(fg, alpha)))
             {
                 g.FillPath(b, p);
@@ -5799,7 +5844,7 @@ namespace MochiNotch
                 }
                 else
                 {
-                    using (Font pf = new Font("Segoe UI", p.Size, FontStyle.Bold, GraphicsUnit.Point))
+                    using (Font pf = UiFont(p.Size, FontStyle.Bold))
                     using (SolidBrush pb = new SolidBrush(WithAlpha(p.Color, a)))
                     {
                         g.DrawString(p.Symbol, pf, pb, p.X, p.Y);
@@ -8540,7 +8585,7 @@ namespace MochiNotch
             using (GraphicsPath pp = BuildRoundRect(pillR, Px(10)))
             using (SolidBrush pb = new SolidBrush(WithAlpha(Color.FromArgb(52, activeHwEventColor.R, activeHwEventColor.G, activeHwEventColor.B), effAlpha)))
             using (Pen ppen = new Pen(WithAlpha(activeHwEventColor, effAlpha * 0.65f), Px(1f)))
-            using (Font bf = new Font("Segoe UI", 7.8f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font bf = UiFont(7.8f, FontStyle.Bold))
             using (SolidBrush bb = new SolidBrush(WithAlpha(activeHwEventColor, effAlpha)))
             {
                 g.FillPath(pb, pp);
@@ -8553,8 +8598,8 @@ namespace MochiNotch
             float txtX = iconCX + Px(22);
             float txtW = Math.Max(Px(60), pillR.X - txtX - Px(8));
             float slideY = (1f - (1f - (float)Math.Pow(1f - popIn, 3.0))) * Px(5f);
-            using (Font tf = new Font("Segoe UI", 8.8f, FontStyle.Bold, GraphicsUnit.Point))
-            using (Font sf = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font tf = UiFont(8.8f, FontStyle.Bold))
+            using (Font sf = UiFont(7.3f, FontStyle.Bold))
             using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, effAlpha)))
             using (SolidBrush sb = new SolidBrush(WithAlpha(activeHwEventColor, effAlpha * 0.92f)))
             {
@@ -8989,7 +9034,7 @@ namespace MochiNotch
                         Text = L("Tanggal: ", "Date: ", "日付: ", "날짜: ") + calSelectedDate.ToString("ddd, dd MMM yyyy"),
                         Location = new Point(16, 14),
                         Size = new Size(308, 20),
-                        Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                        Font = UiFont(9.5f, FontStyle.Bold),
                         ForeColor = th.Accent
                     };
                     Label lblTitle = new Label
@@ -8997,13 +9042,13 @@ namespace MochiNotch
                         Text = L("Nama Aktivitas / Pengingat:", "Activity / Reminder Title:", "予定タイトル:", "활동 / 알림 제목:"),
                         Location = new Point(16, 40),
                         Size = new Size(308, 18),
-                        Font = new Font("Segoe UI", 8.5f)
+                        Font = UiFont(8.5f)
                     };
                     TextBox txtTitle = new TextBox
                     {
                         Location = new Point(16, 61),
                         Size = new Size(308, 24),
-                        Font = new Font("Segoe UI", 9.5f),
+                        Font = UiFont(9.5f),
                         BackColor = Color.FromArgb(44, 36, 58),
                         ForeColor = Color.White,
                         BorderStyle = BorderStyle.FixedSingle
@@ -9014,7 +9059,7 @@ namespace MochiNotch
                         Text = L("Atur Jam Notif:", "Reminder Time:", "通知時刻:", "알림 시간:"),
                         Location = new Point(16, 97),
                         Size = new Size(132, 22),
-                        Font = new Font("Segoe UI", 8.8f),
+                        Font = UiFont(8.8f),
                         Checked = false
                     };
                     DateTimePicker dtpTime = new DateTimePicker
@@ -9038,7 +9083,7 @@ namespace MochiNotch
                         BackColor = th.Accent,
                         ForeColor = Color.FromArgb(24, 16, 28),
                         FlatStyle = FlatStyle.Flat,
-                        Font = new Font("Segoe UI", 9f, FontStyle.Bold)
+                        Font = UiFont(9f, FontStyle.Bold)
                     };
                     btnSave.FlatAppearance.BorderSize = 0;
 
@@ -9051,7 +9096,7 @@ namespace MochiNotch
                         BackColor = Color.FromArgb(56, 48, 70),
                         ForeColor = Color.White,
                         FlatStyle = FlatStyle.Flat,
-                        Font = new Font("Segoe UI", 9f)
+                        Font = UiFont(9f)
                     };
                     btnCancel.FlatAppearance.BorderSize = 0;
 
@@ -9130,7 +9175,7 @@ namespace MochiNotch
             hitZones.Add(new HitZone("cal_next_month", nextR));
             hitZones.Add(new HitZone("cal_today", monthR));
 
-            using (Font nf = new Font("Segoe UI", 7.3f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font nf = UiFont(7.3f, FontStyle.Bold))
             using (SolidBrush nb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             using (SolidBrush ab = new SolidBrush(WithAlpha(th.Accent, alpha)))
             {
@@ -9152,7 +9197,7 @@ namespace MochiNotch
             };
             float colW = cw / 7f;
             float wkY = navY + navH + Px(1);
-            using (Font wf = new Font("Segoe UI", 6.2f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font wf = UiFont(6.2f, FontStyle.Bold))
             using (SolidBrush wb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * 0.85f)))
             {
                 StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
@@ -9167,7 +9212,7 @@ namespace MochiNotch
             DateTime gridStart = firstDay.AddDays(-startOffset);
             float gridTop = wkY + Px(10.5f);
             float rowH = Px(11.2f);
-            using (Font df = new Font("Segoe UI", 6.6f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font df = UiFont(6.6f, FontStyle.Bold))
             {
                 StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
                 for (int r = 0; r < 6; r++)
@@ -9248,8 +9293,8 @@ namespace MochiNotch
             hitZones.Add(new HitZone("cal_add", addBtn));
             using (GraphicsPath ap2 = BuildRoundRect(addBtn, Px(8)))
             using (SolidBrush ab2 = new SolidBrush(WithAlpha(hoveredZoneId == "cal_add" ? th.Accent : th.AccentSoft, alpha)))
-            using (Font hf = new Font("Segoe UI", 7.6f, FontStyle.Bold, GraphicsUnit.Point))
-            using (Font bf = new Font("Segoe UI", 7.1f, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font hf = UiFont(7.6f, FontStyle.Bold))
+            using (Font bf = UiFont(7.1f, FontStyle.Bold))
             using (SolidBrush hb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             using (SolidBrush abTxt = new SolidBrush(WithAlpha(hoveredZoneId == "cal_add" ? Color.FromArgb(24, 16, 28) : th.Accent, alpha)))
             {
@@ -9262,7 +9307,7 @@ namespace MochiNotch
             float listY = topY + Px(21);
             if (dayList.Count == 0)
             {
-                using (Font ef = new Font("Segoe UI", 7.6f, FontStyle.Regular, GraphicsUnit.Point))
+                using (Font ef = UiFont(7.6f, FontStyle.Regular))
                 using (SolidBrush eb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * 0.85f)))
                 {
                     StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
@@ -9297,7 +9342,7 @@ namespace MochiNotch
                     g.FillPath(rb, rp);
                 }
 
-                using (Font cf = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font cf = UiFont(8.0f, FontStyle.Bold))
                 using (SolidBrush cbTxt = new SolidBrush(WithAlpha(act.IsDone ? Color.FromArgb(118, 232, 168) : th.Accent, alpha)))
                 using (SolidBrush dbTxt = new SolidBrush(WithAlpha(hoveredZoneId == ("cal_del_" + act.Id) ? Color.FromArgb(255, 118, 144) : th.TextSecondary, alpha)))
                 {
@@ -9312,7 +9357,7 @@ namespace MochiNotch
                     RectangleF timePill = new RectangleF(textLeft, ry + Px(3), Px(34), Px(15));
                     using (GraphicsPath tp = BuildRoundRect(timePill, Px(5)))
                     using (SolidBrush tpb = new SolidBrush(WithAlpha(th.AccentSoft, alpha)))
-                    using (Font tf = new Font("Segoe UI", 6.6f, FontStyle.Bold, GraphicsUnit.Point))
+                    using (Font tf = UiFont(6.6f, FontStyle.Bold))
                     using (SolidBrush ttb = new SolidBrush(WithAlpha(th.Accent, alpha)))
                     {
                         g.FillPath(tpb, tp);
@@ -9323,7 +9368,7 @@ namespace MochiNotch
                 }
 
                 RectangleF titleR = new RectangleF(textLeft, ry + Px(2), Math.Max(Px(30), delR.X - textLeft - Px(2)), Px(17));
-                using (Font tf = new Font("Segoe UI", 7.4f, act.IsDone ? FontStyle.Strikeout : FontStyle.Regular, GraphicsUnit.Point))
+                using (Font tf = UiFont(7.4f, act.IsDone ? FontStyle.Strikeout : FontStyle.Regular))
                 using (SolidBrush tb = new SolidBrush(WithAlpha(act.IsDone ? th.TextSecondary : th.TextPrimary, alpha)))
                 {
                     StringFormat lfmt = new StringFormat { LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
@@ -9337,7 +9382,7 @@ namespace MochiNotch
                 RectangleF dnR = new RectangleF(actCard.Right - Px(20), listY + Px(34), Px(14), Px(30));
                 hitZones.Add(new HitZone("cal_scroll_up", upR));
                 hitZones.Add(new HitZone("cal_scroll_down", dnR));
-                using (Font sf = new Font("Segoe UI", 6.8f, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font sf = UiFont(6.8f, FontStyle.Bold))
                 using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
                 {
                     StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
