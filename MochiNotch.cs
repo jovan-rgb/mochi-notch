@@ -1371,9 +1371,14 @@ namespace MochiNotch
                         if (hideVal != null)
                             browserHideMode = Math.Max(-1, Math.Min(4, Convert.ToInt32(hideVal)));
 
-                        object fsHideVal = key.GetValue("AutoHideFullscreen");
-                        if (fsHideVal != null)
-                            autoHideOnFullscreen = (Convert.ToInt32(fsHideVal) != 0);
+                        // v1.12.11 one-time migration: the legacy key is 0 for nearly every existing
+                        // user (it was the old default and got saved automatically), so only the new
+                        // V2 key counts as a deliberate choice. Absent V2 -> default ON (fullscreen tuck).
+                        object fsHideV2Val = key.GetValue("AutoHideFullscreenV2");
+                        if (fsHideV2Val != null)
+                            autoHideOnFullscreen = (Convert.ToInt32(fsHideV2Val) != 0);
+                        else
+                            autoHideOnFullscreen = true;
 
                         object miniLyrVal = key.GetValue("ShowCompactLyrics");
                         if (miniLyrVal != null)
@@ -1439,6 +1444,7 @@ namespace MochiNotch
                         key.SetValue("Mascot", mascotIndex, RegistryValueKind.DWord);
                         key.SetValue("AutoHideMode", browserHideMode, RegistryValueKind.DWord);
                         key.SetValue("AutoHideFullscreen", autoHideOnFullscreen ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("AutoHideFullscreenV2", autoHideOnFullscreen ? 1 : 0, RegistryValueKind.DWord);
                         key.SetValue("ShowCompactLyrics", showCompactLyrics ? 1 : 0, RegistryValueKind.DWord);
                         key.SetValue("PreferRomanizedLyrics", preferRomanizedLyrics ? 1 : 0, RegistryValueKind.DWord);
                         key.SetValue("HorizontalOffset", horizontalOffset, RegistryValueKind.DWord);
