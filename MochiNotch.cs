@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.10.0")]
+[assembly: AssemblyVersion("1.12.11.0")]
 
 namespace MochiNotch
 {
@@ -766,8 +766,9 @@ namespace MochiNotch
         // Browser Tab Auto-Hide state
         // Modes: 0 = Auto (Touch or >=5 tabs), 1 = >=3 tabs, 2 = >=5 tabs, 3 = >=8 tabs, 4 = Touch Notch Only, -1 = Off
         private volatile int browserHideMode = 0;
-        private volatile bool autoHideOnFullscreen = false;
+        private volatile bool autoHideOnFullscreen = true; // v1.12.11: ON by default — fullscreen video/games tuck the notch away
         private volatile bool detectedBrowserAutoHide = false;
+        private volatile bool detectedFullscreenHide = false; // true while the current tuck is caused by a true-fullscreen window
         private volatile int detectedBrowserTabCount = 0;
         private volatile int monTopScreen = 0;
         private Rectangle currentMonBounds = Rectangle.Empty;
@@ -855,7 +856,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.10";
+        public const string AppVersionString = "1.12.11";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -1742,7 +1743,7 @@ namespace MochiNotch
             {
                 autoHideOnFullscreen = !autoHideOnFullscreen;
                 fsHideItem.Checked = autoHideOnFullscreen;
-                if (!autoHideOnFullscreen) detectedBrowserAutoHide = false;
+                if (!autoHideOnFullscreen) { detectedBrowserAutoHide = false; detectedFullscreenHide = false; }
                 SaveUserSettings();
             };
             browserMenu.DropDownItems.Add(fsHideItem);
@@ -3208,7 +3209,7 @@ namespace MochiNotch
                 lastAnnouncedTrack = "";
             }
 
-            bool browserWantsMiniPeek = (browserHideMode >= 0) && detectedBrowserAutoHide && !isExpanded && !isPinned && (externalDragWakeHoldTimer <= 0f) && (hwEventTimer <= 0f);
+            bool browserWantsMiniPeek = ((browserHideMode >= 0) || detectedFullscreenHide) && detectedBrowserAutoHide && !isExpanded && !isPinned && (externalDragWakeHoldTimer <= 0f) && (hwEventTimer <= 0f);
 
             if (browserWantsMiniPeek)
             {
@@ -5931,6 +5932,7 @@ namespace MochiNotch
                     if ((mode < 0 && !fsHide) || isHiddenToTray)
                     {
                         detectedBrowserAutoHide = false;
+                        detectedFullscreenHide = false;
                         detectedBrowserTabCount = 0;
                         Thread.Sleep(550);
                         continue;
@@ -5946,6 +5948,7 @@ namespace MochiNotch
                     NativeMethods.RECT topWinRect;
                     IntPtr topAppHwnd = FindFrontmostTopWindow(selfHwnd, centerX, topY, out topWinRect);
                     bool shouldHideNow = false;
+                    bool thisTickFullscreen = false;
                     int tabCount = 0;
 
                     if (topAppHwnd != IntPtr.Zero)
@@ -5955,6 +5958,7 @@ namespace MochiNotch
                         if (IsWindowTrueFullscreen(topAppHwnd, topWinRect, monBounds))
                         {
                             detectedBrowserTabCount = 0;
+                            thisTickFullscreen = true;
                             shouldHideNow = fsHide;
                         }
                         else if (mode >= 0)
@@ -5981,6 +5985,10 @@ namespace MochiNotch
                     {
                         detectedBrowserTabCount = 0;
                     }
+
+                    // Remember whether the current tuck is fullscreen-driven so the render tick can
+                    // honor it even when the tab auto-hide mode itself is set to Off (v1.12.11).
+                    detectedFullscreenHide = thisTickFullscreen && fsHide;
 
                     if (shouldHideNow)
                     {
