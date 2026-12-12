@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.12.4"
+let AppVersionString = "1.12.5"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 

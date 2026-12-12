@@ -2,7 +2,7 @@
 set -euo pipefail
 
 APP_NAME="MochiNotch"
-APP_VERSION="${APP_VERSION:-1.12.4}"
+APP_VERSION="${APP_VERSION:-1.12.5}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/build_macos_tmp"
 APP_BUNDLE="$ROOT_DIR/${APP_NAME}.app"

@@ -14,7 +14,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch Setup Installer")]
 [assembly: AssemblyDescription("Installer & Uninstaller for MochiNotch Cute Windows Notch")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.4.0")]
+[assembly: AssemblyVersion("1.12.5.0")]
 
 namespace MochiNotchSetup
 {
@@ -22,7 +22,7 @@ namespace MochiNotchSetup
     {
         public const string AppId = "MochiNotch";
         public const string AppDisplayName = "MochiNotch - Cute Windows Notch";
-        public const string AppVersion = "1.12.4";
+        public const string AppVersion = "1.12.5";
         public const string AppPublisher = "MochiNotch";
         public const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MochiNotch";
         public const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -83,30 +83,38 @@ namespace MochiNotchSetup
         {
             try
             {
-                Process[] procs = Process.GetProcessesByName("MochiNotch");
-                foreach (Process p in procs)
+                int selfId = Process.GetCurrentProcess().Id;
+                // Also stop a lingering "Uninstall" process: a running Uninstall.exe locks its own
+                // image file, which made File.Copy(overwrite) fail with "Access is denied" on reinstall.
+                string[] names = new string[] { "MochiNotch", "Uninstall" };
+                foreach (string name in names)
                 {
-                    try
+                    Process[] procs = Process.GetProcessesByName(name);
+                    foreach (Process p in procs)
                     {
-                        if (!p.HasExited)
+                        try
                         {
-                            p.Kill();
-                            p.WaitForExit(2000);
+                            if (p.Id == selfId) continue; // never kill ourselves (e.g. setup launched as Uninstall.exe)
+                            if (!p.HasExited)
+                            {
+                                p.Kill();
+                                p.WaitForExit(3000);
+                            }
                         }
-                    }
-                    catch
-                    {
-                    }
-                    finally
-                    {
-                        p.Dispose();
+                        catch
+                        {
+                        }
+                        finally
+                        {
+                            p.Dispose();
+                        }
                     }
                 }
             }
             catch
             {
             }
-            Thread.Sleep(250);
+            Thread.Sleep(400);
         }
 
         public static void PerformInstall(
@@ -131,7 +139,7 @@ namespace MochiNotchSetup
             string currentExe = Application.ExecutablePath;
             if (!string.Equals(Path.GetFullPath(currentExe), Path.GetFullPath(uninstallerExe), StringComparison.OrdinalIgnoreCase))
             {
-                File.Copy(currentExe, uninstallerExe, true);
+                CopyFileWithRetry(currentExe, uninstallerExe);
             }
 
             // Compute installed size in KB for Programs and Features
@@ -307,18 +315,71 @@ namespace MochiNotchSetup
             }
         }
 
+        private static void ClearReadOnly(string path)
+        {
+            try
+            {
+                if (File.Exists(path))
+                    File.SetAttributes(path, FileAttributes.Normal);
+            }
+            catch
+            {
+            }
+        }
+
+        private static void CopyFileWithRetry(string source, string dest)
+        {
+            Exception last = null;
+            for (int attempt = 0; attempt < 12; attempt++)
+            {
+                try
+                {
+                    ClearReadOnly(dest);
+                    File.Copy(source, dest, true);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    if (!(ex is IOException) && !(ex is UnauthorizedAccessException))
+                        throw;
+                    last = ex;
+                    Thread.Sleep(250);
+                }
+            }
+            if (last != null) throw last;
+            throw new IOException("Gagal menyalin file: " + dest);
+        }
+
         private static void ExtractResourceToFile(string resourceName, string targetPath)
         {
             Assembly asm = Assembly.GetExecutingAssembly();
-            using (Stream s = asm.GetManifestResourceStream(resourceName))
+            Exception last = null;
+            for (int attempt = 0; attempt < 12; attempt++)
             {
-                if (s == null)
-                    throw new InvalidOperationException("Resource tidak ditemukan: " + resourceName);
-                using (FileStream fs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                try
                 {
-                    s.CopyTo(fs);
+                    ClearReadOnly(targetPath);
+                    using (Stream s = asm.GetManifestResourceStream(resourceName))
+                    {
+                        if (s == null)
+                            throw new InvalidOperationException("Resource tidak ditemukan: " + resourceName);
+                        using (FileStream fs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                        {
+                            s.CopyTo(fs);
+                        }
+                    }
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    if (!(ex is IOException) && !(ex is UnauthorizedAccessException))
+                        throw;
+                    last = ex;
+                    Thread.Sleep(250);
                 }
             }
+            if (last != null) throw last;
+            throw new IOException("Gagal menulis file: " + targetPath);
         }
 
         private static void SafeDeleteFile(string path)
@@ -326,7 +387,10 @@ namespace MochiNotchSetup
             try
             {
                 if (File.Exists(path))
+                {
+                    ClearReadOnly(path);
                     File.Delete(path);
+                }
             }
             catch
             {
@@ -696,7 +760,16 @@ namespace MochiNotchSetup
             {
                 btnInstall.Enabled = true;
                 lblStatus.Text = "Gagal memasang: " + ex.Message;
-                MessageBox.Show("Terjadi kesalahan saat instalasi:\n" + ex.Message, "Error Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                string hint = "";
+                if (ex is UnauthorizedAccessException || ex is IOException)
+                {
+                    hint = "\n\n" + L(
+                        "File sedang dikunci (MochiNotch masih berjalan, antivirus sedang memindai, atau file bersifat read-only). Tutup MochiNotch dulu, tunggu sebentar, lalu coba lagi — atau jalankan Setup sebagai Administrator.",
+                        "A file is locked (MochiNotch is still running, your antivirus is scanning it, or the file is read-only). Close MochiNotch first, wait a moment, then try again — or run Setup as Administrator.",
+                        "ファイルがロックされています（MochiNotch実行中、アンチウイルススキャン中、読み取り専用の可能性があります）。MochiNotchを閉じて少し待ってから、もう一度お試しください。または管理者として実行してください。",
+                        "파일이 잠겨 있습니다 (MochiNotch 실행 중, 백신 검사 중, 읽기 전용일 수 있음). MochiNotch를 닫고 잠시 기다린 후 다시 시도하세요. 또는 관리자로 실행하세요.");
+                }
+                MessageBox.Show("Terjadi kesalahan saat instalasi:\n" + ex.Message + hint, "Error Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
