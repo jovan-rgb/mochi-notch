@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.9.0")]
+[assembly: AssemblyVersion("1.12.10.0")]
 
 namespace MochiNotch
 {
@@ -783,7 +783,7 @@ namespace MochiNotch
 
         private static readonly HashSet<string> KnownBrowserProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "chrome", "msedge", "brave", "firefox", "opera", "vivaldi", "arc", "zen",
+            "chrome", "msedge", "brave", "firefox", "opera", "opera_gx", "vivaldi", "arc", "zen",
             "floorp", "waterfox", "librewolf", "thorium", "chromium", "whale", "yandex",
             "maxthon", "iridium", "centbrowser", "slimjet", "palemoon", "seamonkey",
             "duckduckgo", "sidekick", "epic", "dragon", "iron", "comet", "supermium",
@@ -855,7 +855,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.9";
+        public const string AppVersionString = "1.12.10";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -6169,6 +6169,29 @@ namespace MochiNotch
                 {
                 }
             }
+
+            // Pass 3: Opera / Opera GX custom Chromium UI exposes tabs as Buttons (not TabItems),
+            // so Pass 1/2 count 0 and the notch never tucks away. Targeted by process name only.
+            if (tabCount == 0)
+            {
+                try
+                {
+                    string procName = GetProcessNameFast(appHwnd);
+                    string pLow = (procName ?? "").ToLowerInvariant();
+                    if (pLow.Contains("opera"))
+                    {
+                        AutomationElement operaRoot = AutomationElement.FromHandle(appHwnd);
+                        if (operaRoot != null)
+                        {
+                            CountOperaStyleTopTabs(operaRoot, monTop, winRect.Right, overlapLeft, overlapRight,
+                                ref tabCount, ref overlapsNotch, ref anyTabBounds);
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
         }
 
         private void InspectAutomationRootForTopTabs(
@@ -6319,6 +6342,94 @@ namespace MochiNotch
                     }
 
                     try { ch = walker.GetNextSibling(ch); } catch { break; }
+                }
+            }
+        }
+
+        // Pass 3 for Opera / Opera GX: their custom Chromium UI exposes tabs as Buttons/ListItems
+        // (not TabItems), so the generic TabItem passes find 0 and the notch never tucks away.
+        // Targeted strictly by process name so other apps are unaffected. Tab candidates must be
+        // wide, named, on-screen buttons in the top strip, away from the window caption buttons.
+        private void CountOperaStyleTopTabs(
+            AutomationElement root, int monTop, int winRight, int overlapLeft, int overlapRight,
+            ref int tabCount, ref bool overlapsNotch, ref bool anyTabBounds)
+        {
+            TreeWalker walker = TreeWalker.ControlViewWalker;
+            Queue<AutomationElement> queue = new Queue<AutomationElement>();
+            Queue<int> depths = new Queue<int>();
+            queue.Enqueue(root);
+            depths.Enqueue(0);
+            HashSet<string> seen = new HashSet<string>();
+
+            int visited = 0;
+            float maxContainerTop = monTop + Px(88);
+            float maxTabTop = monTop + Px(64);
+
+            while (queue.Count > 0 && visited < 700)
+            {
+                AutomationElement cur = queue.Dequeue();
+                int depth = depths.Dequeue();
+                if (depth > 10) continue;
+
+                AutomationElement child = null;
+                try { child = walker.GetFirstChild(cur); } catch { continue; }
+
+                while (child != null && visited < 700)
+                {
+                    visited++;
+                    try
+                    {
+                        ControlType ct = child.Current.ControlType;
+                        if (ct != ControlType.Document && ct != ControlType.List && ct != ControlType.DataGrid && ct != ControlType.Tree)
+                        {
+                            System.Windows.Rect r = child.Current.BoundingRectangle;
+                            bool hasRect = !r.IsEmpty &&
+                                           !double.IsNaN(r.Left) && !double.IsInfinity(r.Left) &&
+                                           (r.Width > 1.0 || r.Height > 1.0);
+
+                            bool isCandidateType = (ct == ControlType.Button || ct == ControlType.ListItem || ct == ControlType.TabItem);
+                            if (isCandidateType && hasRect)
+                            {
+                                bool isOffscreen = false;
+                                string elName = null;
+                                try { isOffscreen = child.Current.IsOffscreen; } catch { }
+                                try { elName = child.Current.Name; } catch { }
+
+                                if (!isOffscreen && !string.IsNullOrEmpty(elName) &&
+                                    r.Width >= Px(40) && r.Width <= Px(430) &&
+                                    r.Height >= Px(18) && r.Height <= Px(56) &&
+                                    r.Top >= (monTop - Px(10)) && r.Top <= maxTabTop &&
+                                    r.Bottom >= (monTop + Px(14)) &&
+                                    r.Left < winRight - Px(150))
+                                {
+                                    string key = ((int)Math.Round(r.Left)).ToString() + ":" + ((int)Math.Round(r.Top)).ToString();
+                                    if (seen.Add(key))
+                                    {
+                                        tabCount++;
+                                        anyTabBounds = true;
+                                        if (r.Right >= overlapLeft && r.Left <= overlapRight)
+                                            overlapsNotch = true;
+                                    }
+                                }
+                            }
+                            else if (!hasRect || r.Top <= maxContainerTop)
+                            {
+                                bool isBodyPane = hasRect &&
+                                                  r.Top >= (monTop + Px(48)) &&
+                                                  r.Height > Px(180);
+                                if (!isBodyPane)
+                                {
+                                    queue.Enqueue(child);
+                                    depths.Enqueue(depth + 1);
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+
+                    try { child = walker.GetNextSibling(child); } catch { break; }
                 }
             }
         }
