@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.13.0")]
+[assembly: AssemblyVersion("1.12.14.0")]
 
 namespace MochiNotch
 {
@@ -148,6 +148,42 @@ namespace MochiNotch
 
         [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
         public static extern bool DeleteObject(IntPtr hObject);
+
+        // ---- Reusable 32bpp DIBSection for UpdateLayeredWindow (v1.12.14 RAM fix) ----
+        // Previously PushBitmapToLayeredWindow called bmp.GetHbitmap() + CreateCompatibleDC()
+        // on EVERY 16ms frame, copying the whole 508x264 ARGB surface (~0.5MB) through the GDI
+        // heap 60x/sec. That churn fragmented the native heap and inflated the working set.
+        // Now one compatible DC + one top-down DIBSection are created once and reused; each
+        // frame only blits surfaceBmp into it (Clear + DrawImage) before UpdateLayeredWindow.
+        public const int BI_RGB = 0;
+        public const uint DIB_RGB_COLORS = 0;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAPINFOHEADER
+        {
+            public uint biSize;
+            public int biWidth;
+            public int biHeight;
+            public ushort biPlanes;
+            public ushort biBitCount;
+            public uint biCompression;
+            public uint biSizeImage;
+            public int biXPelsPerMeter;
+            public int biYPelsPerMeter;
+            public uint biClrUsed;
+            public uint biClrImportant;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAPINFO
+        {
+            public BITMAPINFOHEADER bmiHeader; // no color table needed for 32bpp BI_RGB
+        }
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern IntPtr CreateDIBSection(
+            IntPtr hdc, ref BITMAPINFO pbmi, uint iUsage,
+            out IntPtr ppvBits, IntPtr hSection, uint dwOffset);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool GetSystemTimes(
@@ -695,6 +731,42 @@ namespace MochiNotch
         private readonly int canvasH;
         private Bitmap surfaceBmp;
 
+        // v1.12.14 RAM fix: reusable layered-window DC/DIBSection (see PushBitmapToLayeredWindow).
+        private IntPtr layeredMemDc = IntPtr.Zero;
+        private IntPtr layeredBitmap = IntPtr.Zero;
+        private IntPtr layeredOldBitmap = IntPtr.Zero;
+        private Graphics layeredGraphics = null;
+
+        // v1.12.14 RAM fix: adaptive rasterisation counters (logic still ticks at 60Hz,
+        // only the expensive GDI+ redraw + UpdateLayeredWindow push is skipped while idle).
+        private int frameTickCount = 0;
+        private bool hasRenderedFrame = false;
+        private Point lastRenderedMousePt = new Point(int.MinValue, int.MinValue);
+
+        // v1.12.14 RAM fix: compact clock strings only change once a minute; cache them
+        // (and the per-language CultureInfo) instead of allocating/formatting every frame.
+        private static readonly CultureInfo[] compactCultures = new CultureInfo[]
+        {
+            CultureInfo.GetCultureInfo("id-ID"),
+            CultureInfo.GetCultureInfo("en-US"),
+            CultureInfo.GetCultureInfo("ja-JP"),
+            CultureInfo.GetCultureInfo("ko-KR")
+        };
+        private long cachedCompactClockKey = -1;
+        private string cachedCompactTimeText = "";
+        private string cachedCompactDateText = "";
+
+        // v1.12.14 RAM fix: shared StringFormats. Drawing code previously allocated a new
+        // StringFormat in ~26 draw sites per frame and (leak) never disposed most of them,
+        // leaving GDI+ handles to the finalizer. These 6 configs cover every draw site;
+        // DrawString never mutates the format, and all drawing happens on the UI thread.
+        private static readonly StringFormat fmtCenterCenterEllipsisNoWrap = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+        private static readonly StringFormat fmtNearTopEllipsisNoWrap = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+        private static readonly StringFormat fmtNearCenterEllipsis = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter };
+        private static readonly StringFormat fmtNearCenterEllipsisNoWrap = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+        private static readonly StringFormat fmtCenterCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        private static readonly StringFormat fmtNearCenter = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
+
         // Cached dashboard fonts (v1.12.4 smoothness fix): created ONCE instead of allocating/disposing
         // HFONTs every rendered frame (header + speech + 6 tabs). Per-frame font churn during tab
         // transitions (old+new content drawn together) caused visible hitching on weaker machines.
@@ -702,6 +774,20 @@ namespace MochiNotch
         private Font fontPetLevel;
         private Font fontSpeech;
         private Font fontTabBar;
+
+        // v1.12.14 RAM fix: UiFont() cache (family|size|style -> shared Font). UI-thread
+        // only (all draw/dialog calls happen there), so no locking needed. Bounded: once the
+        // cap is hit, further sizes (e.g. continuous random particle sizes) fall back to a
+        // plain new Font that the caller's `using` disposes as before.
+        private readonly Dictionary<string, Font> fontCache = new Dictionary<string, Font>(StringComparer.Ordinal);
+        private const int FontCacheMaxEntries = 192;
+
+        private void ClearFontCache()
+        {
+            foreach (Font f in fontCache.Values)
+                f.Dispose();
+            fontCache.Clear();
+        }
 
         // Japanese UI font (v1.12.9): "Segoe UI" has no kanji glyphs, so Windows substituted
         // inconsistent fallback fonts for Japanese text. In Japanese mode use Meiryo
@@ -741,6 +827,32 @@ namespace MochiNotch
         }
 
         private Font UiFont(float size, FontStyle style)
+        {
+            string family = (langIndex == 2) ? ResolveJapaneseFontFamily() : "Segoe UI";
+
+            // v1.12.14 RAM fix: reuse a shared Font per (family, size, style) instead of
+            // `new Font(...)` + Dispose on every frame. Callers must NOT dispose the returned
+            // font (draw sites declare it in a bare block; see UiFontOwned for owned fonts).
+            // System.Drawing.Font is sealed, so sharing is done by caching instances directly.
+            string key = family + "|" + size.ToString("R", CultureInfo.InvariantCulture) + "|" + ((int)style).ToString(CultureInfo.InvariantCulture);
+            Font cached;
+            if (fontCache.TryGetValue(key, out cached))
+                return cached;
+            if (fontCache.Count >= FontCacheMaxEntries)
+                return new Font(family, size, style, GraphicsUnit.Point);
+            cached = new Font(family, size, style, GraphicsUnit.Point);
+            fontCache[key] = cached;
+            return cached;
+        }
+
+        // Owned (non-cached) font for WinForms controls: the caller/control owns disposal,
+        // so these must never be the shared cache instances returned by UiFont().
+        private Font UiFontOwned(float size)
+        {
+            return UiFontOwned(size, FontStyle.Regular);
+        }
+
+        private Font UiFontOwned(float size, FontStyle style)
         {
             string family = (langIndex == 2) ? ResolveJapaneseFontFamily() : "Segoe UI";
             return new Font(family, size, style, GraphicsUnit.Point);
@@ -857,7 +969,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.13";
+        public const string AppVersionString = "1.12.14";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -3541,7 +3653,33 @@ namespace MochiNotch
             // v1.12.4: tab transitions render at FULL 60 FPS again. The v1.12.3 30 FPS cap felt laggy/heavy
             // (33ms frame steps are visibly choppy); the cost difference is only during the ~0.42s morph,
             // and RAM is identical either way (same surface bitmap). Easing/duration from v1.12.3 stay.
-            RenderLayeredNotch(clientMouse, effectiveBrowserHide);
+            //
+            // v1.12.14 RAM fix: adaptive rasterisation. All state/logic above still runs every
+            // 16ms tick (hover, drag-approach, springs, timers), but the expensive GDI+ redraw
+            // + UpdateLayeredWindow push is skipped on ticks where nothing visibly changes:
+            // collapsed + not hovering + no spring/particle/audio/lyric/pomodoro activity and
+            // the mouse barely moved (eyes) -> redraw only every 6th tick (~10 FPS, still judge
+            // for the idle breathing/blink-by-refresh, clock minute flips within 100ms).
+            // Expanded/hovering/morphing states remain FULL 60 FPS exactly as before.
+            frameTickCount++;
+            bool visiblyAnimating =
+                isExpanded || isHovering || isDraggingNotch || isDragOverShelf ||
+                tabTransitionT < 1f || hwEventTimer > 0f ||
+                particles.Count > 0 || happyTimer > 0f || snackAnimTimer > 0f ||
+                blinkProgress > 0f || speechPop < 1f ||
+                Math.Abs(velW) > 0.02f || Math.Abs(velH) > 0.02f ||
+                Math.Abs(petSquashVel) > 0.01f || Math.Abs(petSquash) > 0.01f ||
+                smoothAudioLevel > 0.02f || animateWaveform || smtcIsPlayingState ||
+                pomoRunning || lyricsIsFetching || incomingPreviewItems.Count > 0;
+            bool mouseMovedForEyes = !hasRenderedFrame ||
+                Math.Abs(clientMouse.X - lastRenderedMousePt.X) > PxI(4) ||
+                Math.Abs(clientMouse.Y - lastRenderedMousePt.Y) > PxI(4);
+            if (!hasRenderedFrame || visiblyAnimating || mouseMovedForEyes || (frameTickCount % 6) == 0)
+            {
+                RenderLayeredNotch(clientMouse, effectiveBrowserHide);
+                lastRenderedMousePt = clientMouse;
+                hasRenderedFrame = true;
+            }
         }
 
         private void StartGpuMonitorThread()
@@ -3978,17 +4116,22 @@ namespace MochiNotch
             PushBitmapToLayeredWindow(surfaceBmp);
         }
 
+        // v1.12.14 RAM fix: refresh cached compact clock strings at most once a minute
+        // (key includes langIndex so a language switch re-formats immediately).
+        private void RefreshCompactClockCache()
+        {
+            DateTime now = DateTime.Now;
+            long key = (now.Ticks / TimeSpan.TicksPerMinute) * 4 + langIndex;
+            if (key == cachedCompactClockKey) return;
+            cachedCompactClockKey = key;
+            cachedCompactTimeText = now.ToString("HH:mm");
+            cachedCompactDateText = now.ToString("ddd, d MMM yyyy", compactCultures[langIndex]);
+        }
+
         private string GetCompactDateString()
         {
-            CultureInfo ci;
-            switch (langIndex)
-            {
-                case 1: ci = CultureInfo.GetCultureInfo("en-US"); break;
-                case 2: ci = CultureInfo.GetCultureInfo("ja-JP"); break;
-                case 3: ci = CultureInfo.GetCultureInfo("ko-KR"); break;
-                default: ci = CultureInfo.GetCultureInfo("id-ID"); break;
-            }
-            return DateTime.Now.ToString("ddd, d MMM yyyy", ci);
+            RefreshCompactClockCache();
+            return cachedCompactDateText;
         }
 
         private void DrawCompactOrHoverContent(Graphics g, NotchTheme th, float cx, float w, float h, Point clientMouse)
@@ -4013,19 +4156,20 @@ namespace MochiNotch
             DrawKawaiiMascot(g, petX, petY, Px(13.5f), clientMouse, alphaFactor);
 
             // Center-Left: Live Clock + calendar date under it (v1.12.6)
-            string timeStr = DateTime.Now.ToString("HH:mm");
-            using (Font timeFont = UiFont(10.2f, FontStyle.Bold))
+            RefreshCompactClockCache(); // v1.12.14: cached strings, re-formatted ≤1×/minute
+            string timeStr = cachedCompactTimeText;
+            { Font timeFont = UiFont(10.2f, FontStyle.Bold);
             using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alphaFactor)))
             {
                 SizeF ts = g.MeasureString(timeStr, timeFont);
                 float tx = left + Px(52);
                 float timeY = midY - ts.Height * 0.5f - Px(6f);
                 g.DrawString(timeStr, timeFont, tb, tx, timeY);
-                using (Font dateFont = UiFont(7.2f, FontStyle.Regular))
+                { Font dateFont = UiFont(7.2f, FontStyle.Regular);
                 using (SolidBrush db = new SolidBrush(WithAlpha(th.TextSecondary, alphaFactor * 0.92f)))
                 {
                     g.DrawString(GetCompactDateString(), dateFont, db, tx + Px(1f), timeY + ts.Height + Px(1f));
-                }
+                } }
 
                 if (isHovering && !isExpanded && w > Px(275))
                 {
@@ -4034,7 +4178,7 @@ namespace MochiNotch
                     string hint = (!string.IsNullOrEmpty(npTitle) && IsAudioCurrentlyPlaying())
                         ? ("♪ " + npTitle)
                         : L("Klik aku ♥", "Click me ♥", "クリック ♥", "클릭해줘 ♥");
-                    using (Font hf = UiFont(8.2f, FontStyle.Bold))
+                    { Font hf = UiFont(8.2f, FontStyle.Bold);
                     {
                         SizeF hs = g.MeasureString(hint, hf);
                         float maxPillW = Math.Max(Px(80), right - (tx + ts.Width + Px(14)) - Px(14));
@@ -4045,23 +4189,17 @@ namespace MochiNotch
                         using (SolidBrush hb = new SolidBrush(WithAlpha(th.Accent, alphaFactor)))
                         {
                             g.FillPath(pb, pp);
-                            StringFormat hFmt = new StringFormat
-                            {
-                                Alignment = StringAlignment.Center,
-                                LineAlignment = StringAlignment.Center,
-                                Trimming = StringTrimming.EllipsisCharacter,
-                                FormatFlags = StringFormatFlags.NoWrap
-                            };
+                            StringFormat hFmt = fmtCenterCenterEllipsisNoWrap;
                             RectangleF txtPad = new RectangleF(pill.X + Px(5), pill.Y, pill.Width - Px(10), pill.Height);
                             g.DrawString(hint, hf, hb, txtPad, hFmt);
                         }
-                    }
+                    } }
                 }
                 else if (pomoRunning)
                 {
                     // Pomodoro mini pill on compact notch with cute vector tomato!
                     string pStr = string.Format("{0:00}:{1:00}", pomoRemainSec / 60, pomoRemainSec % 60);
-                    using (Font pf = UiFont(8.5f, FontStyle.Bold))
+                    { Font pf = UiFont(8.5f, FontStyle.Bold);
                     {
                         SizeF ps = g.MeasureString(pStr, pf);
                         float pillW = ps.Width + Px(26);
@@ -4074,7 +4212,7 @@ namespace MochiNotch
                             DrawTomatoVector(g, pill.X + Px(11), pill.Y + pill.Height * 0.52f, Px(4.8f), alphaFactor);
                             g.DrawString(pStr, pf, fb, pill.X + Px(20), pill.Y + (pill.Height - ps.Height) * 0.5f);
                         }
-                    }
+                    } }
                 }
                 else if (HasActiveCompactMiniLyric() && w > Px(295))
                 {
@@ -4101,7 +4239,7 @@ namespace MochiNotch
                     RectangleF clipBox = new RectangleF(pill.X + Px(7), pill.Y, pill.Width - Px(14), pill.Height);
                     Region prevClip = g.Clip;
                     g.SetClip(clipBox, CombineMode.Intersect);
-                    using (Font lf = UiFont(8.0f, FontStyle.Bold))
+                    { Font lf = UiFont(8.0f, FontStyle.Bold);
                     using (SolidBrush lb = new SolidBrush(WithAlpha(th.Accent, lineAlpha)))
                     {
                         SizeF ls = g.MeasureString(miniLine, lf);
@@ -4119,14 +4257,14 @@ namespace MochiNotch
                             float scrollX = (scrollWait * Px(28f)) % unitW;
                             g.DrawString(loopStr + miniLine, lf, lb, clipBox.X - scrollX, ly);
                         }
-                    }
+                    } }
                     g.Clip = prevClip;
                 }
                 else if (droppedFiles.Count > 0)
                 {
                     // Temporary dropped files badge on compact notch!
                     string fStr = droppedFiles.Count + L(" File", " Files", " 個", "개");
-                    using (Font ff = UiFont(8.3f, FontStyle.Bold))
+                    { Font ff = UiFont(8.3f, FontStyle.Bold);
                     {
                         SizeF fs = g.MeasureString(fStr, ff);
                         float pillW = fs.Width + Px(26);
@@ -4139,7 +4277,7 @@ namespace MochiNotch
                             DrawFolderVector(g, pill.X + Px(11.5f), pill.Y + pill.Height * 0.52f, Px(5.2f), th.Accent, alphaFactor);
                             g.DrawString(fStr, ff, fb, pill.X + Px(20), pill.Y + (pill.Height - fs.Height) * 0.5f);
                         }
-                    }
+                    } }
                 }
                 else
                 {
@@ -4149,12 +4287,12 @@ namespace MochiNotch
                     {
                         // Live weather temp (v1.12.12) left of the equalizer on the compact notch
                         string weatherTxt = GetWeatherSymbolText() + " " + Math.Round(weatherTempC).ToString("0") + "°";
-                        using (Font wf = UiFont(8.5f, FontStyle.Bold))
+                        { Font wf = UiFont(8.5f, FontStyle.Bold);
                         using (SolidBrush wb = new SolidBrush(WithAlpha(th.TextSecondary, alphaFactor)))
                         {
                             SizeF ws = g.MeasureString(weatherTxt, wf);
                             g.DrawString(weatherTxt, wf, wb, eqRight - Px(30) - ws.Width - Px(7), midY - Px(6));
-                        }
+                        } }
                     }
                     DrawMiniEqualizer(g, eqRight - Px(30), midY, Px(24), Px(14), th.Accent, alphaFactor);
 
@@ -4165,7 +4303,7 @@ namespace MochiNotch
                         g.DrawString("♥", heartF, hb, eqRight - Px(4), midY - Px(8));
                     }
                 }
-            }
+            } }
         }
 
         private void DrawExpandedDashboard(Graphics g, NotchTheme th, float cx, float w, float h, float alpha, Point clientMouse)
@@ -4264,17 +4402,17 @@ namespace MochiNotch
                     g.DrawPath(bpen, bp);
                 }
                 DrawHardwareEventVectorIcon(g, activeHwEventKind, bubbleRect.X + Px(20), bubbleRect.Y + bubbleRect.Height * 0.5f, Px(12.5f), activeHwEventColor, hwEventElapsed, alpha);
-                using (Font tf = UiFont(8.1f, FontStyle.Bold))
-                using (Font sf = UiFont(7.1f, FontStyle.Regular))
+                { Font tf = UiFont(8.1f, FontStyle.Bold);
+                { Font sf = UiFont(7.1f, FontStyle.Regular);
                 using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 using (SolidBrush sb = new SolidBrush(WithAlpha(activeHwEventColor, alpha)))
                 {
-                    StringFormat el = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+                    StringFormat el = fmtNearTopEllipsisNoWrap;
                     float tx = bubbleRect.X + Px(38);
                     float tw = Math.Max(Px(40), bubbleRect.Right - tx - Px(8));
                     g.DrawString(activeHwEventTitle, tf, tb, new RectangleF(tx, bubbleRect.Y + Px(4), tw, Px(15)), el);
                     g.DrawString(activeHwEventSub, sf, sb, new RectangleF(tx, bubbleRect.Y + Px(19), tw, Px(14)), el);
-                }
+                } } }
             }
             else
             {
@@ -4285,12 +4423,7 @@ namespace MochiNotch
                 {
                     g.FillPath(bb, bp);
                     g.DrawPath(bpen, bp);
-                    StringFormat fmt = new StringFormat
-                    {
-                        Alignment = StringAlignment.Near,
-                        LineAlignment = StringAlignment.Center,
-                        Trimming = StringTrimming.EllipsisCharacter
-                    };
+                    StringFormat fmt = fmtNearCenterEllipsis;
                     RectangleF textPad = new RectangleF(bubbleRect.X + Px(9), bubbleRect.Y + Px(2), bubbleRect.Width - Px(16), bubbleRect.Height - Px(4));
                     g.DrawString(speechText, fontSpeech, sb, textPad, fmt);
                 }
@@ -4361,7 +4494,7 @@ namespace MochiNotch
                 using (SolidBrush txtB = new SolidBrush(WithAlpha(tabFg, alpha)))
                 {
                     g.FillPath(tb, tp);
-                    StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
+                    StringFormat cfmt = fmtCenterCenterEllipsisNoWrap;
                     g.DrawString(tabTitles[i], fontTabBar, txtB, tr, cfmt);
                 }
             }
@@ -4502,17 +4635,12 @@ namespace MochiNotch
             }
 
             float hdrMaxW = Math.Max(Px(50), curRight - area.X - Px(4));
-            using (Font hf = UiFont(7.6f, FontStyle.Bold))
+            { Font hf = UiFont(7.6f, FontStyle.Bold);
             using (SolidBrush hb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
             {
-                StringFormat hFmt = new StringFormat
-                {
-                    LineAlignment = StringAlignment.Center,
-                    Trimming = StringTrimming.EllipsisCharacter,
-                    FormatFlags = StringFormatFlags.NoWrap
-                };
+                StringFormat hFmt = fmtNearCenterEllipsisNoWrap;
                 g.DrawString(headerInfo, hf, hb, new RectangleF(area.X + Px(2), area.Y, hdrMaxW, barH), hFmt);
-            }
+            } }
 
             // Main Karaoke Stage Card
             RectangleF stage = new RectangleF(area.X, area.Y + Px(25), area.Width, area.Height - Px(25));
@@ -4530,18 +4658,12 @@ namespace MochiNotch
                 totalLines = activeLyricsList.Count;
             }
 
-            StringFormat centerFmt = new StringFormat
-            {
-                Alignment = StringAlignment.Center,
-                LineAlignment = StringAlignment.Center,
-                Trimming = StringTrimming.EllipsisCharacter,
-                FormatFlags = StringFormatFlags.NoWrap
-            };
+            StringFormat centerFmt = fmtCenterCenterEllipsisNoWrap;
 
             if (string.IsNullOrEmpty(curTitle))
             {
-                using (Font mf = UiFont(8.4f, FontStyle.Bold))
-                using (Font sf = UiFont(7.3f, FontStyle.Regular))
+                { Font mf = UiFont(8.4f, FontStyle.Bold);
+                { Font sf = UiFont(7.3f, FontStyle.Regular);
                 using (SolidBrush mb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 using (SolidBrush subB = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
                 {
@@ -4557,14 +4679,14 @@ namespace MochiNotch
                         "歌詞を自動取得して曲に合わせてリアルタイム同期するよ ♥",
                         "가사를 자동으로 찾아 노래에 맞춰 실시간으로 보여줄게요 ♥"),
                         sf, subB, new RectangleF(stage.X + Px(10), stage.Y + Px(38), stage.Width - Px(20), Px(20)), centerFmt);
-                }
+                } } }
                 return;
             }
 
             if (lyricsIsFetching)
             {
                 string dots = new string('.', 1 + ((int)(animTime * 3.5f) % 3));
-                using (Font mf = UiFont(8.5f, FontStyle.Bold))
+                { Font mf = UiFont(8.5f, FontStyle.Bold);
                 using (SolidBrush mb = new SolidBrush(WithAlpha(th.Accent, alpha)))
                 {
                     g.DrawString(L(
@@ -4573,13 +4695,13 @@ namespace MochiNotch
                         "♫ 同期歌詞を検索中" + dots,
                         "♫ 싱크 가사 검색 중" + dots),
                         mf, mb, stage, centerFmt);
-                }
+                } }
                 return;
             }
 
             if (lyricsIsInstrumental)
             {
-                using (Font mf = UiFont(8.6f, FontStyle.Bold))
+                { Font mf = UiFont(8.6f, FontStyle.Bold);
                 using (SolidBrush mb = new SolidBrush(WithAlpha(th.Accent, alpha)))
                 {
                     g.DrawString(L(
@@ -4588,14 +4710,14 @@ namespace MochiNotch
                         "♪ インストゥルメンタル曲 (歌詞なし) ♪",
                         "♪ 연주곡 (가사 없음) ♪"),
                         mf, mb, stage, centerFmt);
-                }
+                } }
                 return;
             }
 
             if (lyricsNotFound || totalLines == 0)
             {
-                using (Font mf = UiFont(8.2f, FontStyle.Bold))
-                using (Font sf = UiFont(7.2f, FontStyle.Regular))
+                { Font mf = UiFont(8.2f, FontStyle.Bold);
+                { Font sf = UiFont(7.2f, FontStyle.Regular);
                 using (SolidBrush mb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 using (SolidBrush subB = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
                 {
@@ -4611,7 +4733,7 @@ namespace MochiNotch
                         "右上の ↻ ボタンで再検索できるよ ♪",
                         "오른쪽 위 ↻ 버튼으로 다시 검색해 보세요 ♪"),
                         sf, subB, new RectangleF(stage.X + Px(10), stage.Y + Px(38), stage.Width - Px(20), Px(18)), centerFmt);
-                }
+                } } }
                 return;
             }
 
@@ -4638,12 +4760,12 @@ namespace MochiNotch
             if (!string.IsNullOrEmpty(topStageLine))
             {
                 float topAlpha = !string.IsNullOrEmpty(currentOrigSubText) ? 0.72f : 0.44f;
-                using (Font pf = UiFont(7.5f, FontStyle.Regular))
+                { Font pf = UiFont(7.5f, FontStyle.Regular);
                 using (SolidBrush pb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * topAlpha)))
                 {
                     RectangleF prevR = new RectangleF(innerPadX, stage.Y + Px(4) + slideOffsetPx * 0.5f, innerPadW, Px(18));
                     g.DrawString(topStageLine, pf, pb, prevR, centerFmt);
-                }
+                } }
             }
 
             // 2. Active synced lyric line (center, bold glowing accent/primary, auto-scrolls if extra long!)
@@ -4651,7 +4773,7 @@ namespace MochiNotch
             RectangleF curClip = new RectangleF(innerPadX, stage.Y + Px(24), innerPadW, Px(26));
             Region midClipSave = g.Clip;
             g.SetClip(curClip, CombineMode.Intersect);
-            using (Font cf = UiFont(9.3f, FontStyle.Bold))
+            { Font cf = UiFont(9.3f, FontStyle.Bold);
             using (SolidBrush cb = new SolidBrush(WithAlpha(th.Accent, alpha * (0.45f + 0.55f * easeSlide))))
             {
                 SizeF cs = g.MeasureString(activeDisp, cf);
@@ -4669,28 +4791,28 @@ namespace MochiNotch
                     float scrollOff = (waitSec * Px(30f)) % unitW;
                     g.DrawString(loopUnit + activeDisp, cf, cb, curClip.X - scrollOff, cy);
                 }
-            }
+            } }
             g.Clip = midClipSave;
 
             // 3. Upcoming next lyric line (bottom, preview)
             if (!string.IsNullOrEmpty(nextLyricText))
             {
-                using (Font nf = UiFont(7.6f, FontStyle.Regular))
+                { Font nf = UiFont(7.6f, FontStyle.Regular);
                 using (SolidBrush nb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * 0.66f)))
                 {
                     RectangleF nextR = new RectangleF(innerPadX, stage.Y + Px(52) + slideOffsetPx * 0.6f, innerPadW, Px(18));
                     g.DrawString(nextLyricText, nf, nb, nextR, centerFmt);
-                }
+                } }
             }
 
             // Tiny "~Est" corner badge if plain unsynced lyrics fallback is active
             if (!lyricsIsSynced && totalLines > 0)
             {
-                using (Font ef = UiFont(6.4f, FontStyle.Bold))
+                { Font ef = UiFont(6.4f, FontStyle.Bold);
                 using (SolidBrush eb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * 0.55f)))
                 {
                     g.DrawString("~Auto", ef, eb, stage.Right - Px(34), stage.Y + Px(4));
-                }
+                } }
             }
 
             g.Clip = oldStageClip;
@@ -4721,8 +4843,8 @@ namespace MochiNotch
                 float iconCY = area.Y + area.Height * 0.5f;
                 DrawFolderVector(g, iconCX, iconCY, Px(15f), th.Accent, alpha);
 
-                using (Font titleF = UiFont(8.8f, FontStyle.Bold))
-                using (Font subF = UiFont(7.4f, FontStyle.Regular))
+                { Font titleF = UiFont(8.8f, FontStyle.Bold);
+                { Font subF = UiFont(7.4f, FontStyle.Regular);
                 using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
                 {
@@ -4738,7 +4860,7 @@ namespace MochiNotch
                         "탐색기 파일을 맡겨두고 브라우저나 채팅으로 꺼내 쓰세요");
                     g.DrawString(title, titleF, tb, area.X + Px(62), area.Y + Px(25));
                     g.DrawString(sub, subF, sb, area.X + Px(62), area.Y + Px(49));
-                }
+                } } }
 
                 RectangleF addBtn = new RectangleF(area.Right - Px(88), area.Y + (area.Height - Px(28)) * 0.5f, Px(76), Px(28));
                 hitZones.Add(new HitZone("shelf_add", addBtn));
@@ -4757,11 +4879,11 @@ namespace MochiNotch
             if (droppedFiles.Count > 4)
                 countInfo += string.Format(" ({0}/{1})", shelfScrollRow + 1, Math.Max(1, (droppedFiles.Count + 1) / 2 - 1));
 
-            using (Font cf = UiFont(8.0f, FontStyle.Bold))
+            { Font cf = UiFont(8.0f, FontStyle.Bold);
             using (SolidBrush cb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             {
                 g.DrawString(countInfo, cf, cb, area.X + Px(19), area.Y + Px(3));
-            }
+            } }
 
             // Toolbar action buttons on top-right
             float curRight = area.Right;
@@ -4857,21 +4979,15 @@ namespace MochiNotch
                 // File Name & File Size
                 float txtX = icoX + icoSize + Px(6);
                 float txtW = Math.Max(Px(30), rmR.X - txtX - Px(4));
-                using (Font nf = UiFont(7.6f, FontStyle.Bold))
-                using (Font sf = UiFont(6.7f, FontStyle.Regular))
+                { Font nf = UiFont(7.6f, FontStyle.Bold);
+                { Font sf = UiFont(6.7f, FontStyle.Regular);
                 using (SolidBrush nb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
                 {
-                    StringFormat elFmt = new StringFormat
-                    {
-                        Alignment = StringAlignment.Near,
-                        LineAlignment = StringAlignment.Near,
-                        Trimming = StringTrimming.EllipsisCharacter,
-                        FormatFlags = StringFormatFlags.NoWrap
-                    };
+                    StringFormat elFmt = fmtNearTopEllipsisNoWrap;
                     g.DrawString(item.DisplayName, nf, nb, new RectangleF(txtX, cardR.Y + Px(3.5f), txtW, Px(15)), elFmt);
                     g.DrawString(item.SizeText + " • " + dragOutHint, sf, sb, new RectangleF(txtX, cardR.Y + Px(17.5f), txtW, Px(13)), elFmt);
-                }
+                } } }
 
                 // Mini '×' remove button on card right
                 using (GraphicsPath rp = BuildRoundRect(rmR, Px(6)))
@@ -4904,7 +5020,7 @@ namespace MochiNotch
             if (incomingPreviewItems.Count == 0)
             {
                 DrawFolderVector(g, area.X + Px(36), area.Y + area.Height * 0.5f, Px(15f), th.Accent, alpha);
-                using (Font tf = UiFont(9.2f, FontStyle.Bold))
+                { Font tf = UiFont(9.2f, FontStyle.Bold);
                 using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 {
                     g.DrawString(L(
@@ -4913,7 +5029,7 @@ namespace MochiNotch
                         "▼ ここで離して一時保管！ (^ω^) ♥",
                         "▼ 여기에 놓아 파일을 보관하세요! (^ω^) ♥"),
                         tf, tb, area.X + Px(64), area.Y + Px(36));
-                }
+                } }
                 return;
             }
 
@@ -4924,12 +5040,12 @@ namespace MochiNotch
                 "▼ ドロップ検出: " + incomingTotalCount + " 件" + szPart + " — 離して保管！",
                 "▼ 드롭 감지됨: " + incomingTotalCount + "개 항목" + szPart + " — 놓아서 보관!");
 
-            using (Font hf = UiFont(7.8f, FontStyle.Bold))
+            { Font hf = UiFont(7.8f, FontStyle.Bold);
             using (SolidBrush hb = new SolidBrush(WithAlpha(th.Accent, alpha)))
             {
-                StringFormat hFmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+                StringFormat hFmt = fmtNearTopEllipsisNoWrap;
                 g.DrawString(headerText, hf, hb, new RectangleF(area.X + Px(10), area.Y + Px(5), area.Width - Px(20), Px(18)), hFmt);
-            }
+            } }
 
             // Show up to 4 live preview cards of the exact incoming files being dragged!
             float gridTop = area.Y + Px(25);
@@ -4978,19 +5094,15 @@ namespace MochiNotch
                     subLine += "  (+" + (incomingTotalCount - 4) + L(" lagi", " more", " 他", " 외") + ")";
                 }
 
-                using (Font nf = UiFont(7.4f, FontStyle.Bold))
-                using (Font sf = UiFont(6.6f, FontStyle.Regular))
+                { Font nf = UiFont(7.4f, FontStyle.Bold);
+                { Font sf = UiFont(6.6f, FontStyle.Regular);
                 using (SolidBrush nb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 using (SolidBrush sb = new SolidBrush(WithAlpha(th.Accent, alpha * 0.92f)))
                 {
-                    StringFormat elFmt = new StringFormat
-                    {
-                        Trimming = StringTrimming.EllipsisCharacter,
-                        FormatFlags = StringFormatFlags.NoWrap
-                    };
+                    StringFormat elFmt = fmtNearTopEllipsisNoWrap;
                     g.DrawString(item.DisplayName, nf, nb, new RectangleF(txtX, cardR.Y + Px(2.5f), txtW, Px(14)), elFmt);
                     g.DrawString(subLine, sf, sb, new RectangleF(txtX, cardR.Y + Px(16f), txtW, Px(13)), elFmt);
-                }
+                } } }
             }
         }
 
@@ -5065,7 +5177,7 @@ namespace MochiNotch
                 RectangleF titleClipRect = new RectangleF(npLeft, musicCard.Y + Px(8), npWidth, Px(17));
                 Region prevClip = g.Clip;
                 g.SetClip(titleClipRect, CombineMode.Intersect);
-                using (Font tf = UiFont(8.4f, FontStyle.Bold))
+                { Font tf = UiFont(8.4f, FontStyle.Bold);
                 using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 {
                     SizeF tSize = g.MeasureString(curTitle, tf);
@@ -5081,7 +5193,7 @@ namespace MochiNotch
                         float scrollOff = (animTime * Px(26f)) % unitW;
                         g.DrawString(loopUnit + curTitle, tf, tb, npLeft - scrollOff, musicCard.Y + Px(8));
                     }
-                }
+                } }
                 g.Clip = prevClip;
 
                 bool trackActivelyPlaying = IsAudioCurrentlyPlaying();
@@ -5098,26 +5210,26 @@ namespace MochiNotch
                         ? L("Dijeda", "Paused", "一時停止", "일시정지")
                         : (curArtist + L(" (Dijeda)", " (Paused)", " (一時停止)", " (일시정지)")));
                 }
-                using (Font af = UiFont(7.3f, FontStyle.Bold))
+                { Font af = UiFont(7.3f, FontStyle.Bold);
                 using (SolidBrush ab = new SolidBrush(WithAlpha(trackActivelyPlaying ? th.Accent : th.TextSecondary, alpha)))
                 {
-                    StringFormat aFmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+                    StringFormat aFmt = fmtNearTopEllipsisNoWrap;
                     RectangleF aRect = new RectangleF(npLeft, musicCard.Y + Px(27), npWidth - Px(38), Px(15));
                     g.DrawString(artistDisp, af, ab, aRect, aFmt);
-                }
+                } }
                 DrawMiniEqualizer(g, musicCard.Right - Px(42), musicCard.Y + Px(34), Px(30), Px(14), th.Accent, alpha);
             }
             else
             {
                 string dayDate = DateTime.Now.ToString("HH:mm • dd MMM");
-                using (Font df = UiFont(8.5f, FontStyle.Bold))
-                using (Font subF = UiFont(7.1f, FontStyle.Regular))
+                { Font df = UiFont(8.5f, FontStyle.Bold);
+                { Font subF = UiFont(7.1f, FontStyle.Regular);
                 using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
                 {
                     g.DrawString(dayDate, df, tb, npLeft, musicCard.Y + Px(8));
                     g.DrawString(L("Belum ada media", "No media playing", "再生なし", "재생 없음"), subF, sb, npLeft, musicCard.Y + Px(27));
-                }
+                } } }
                 DrawMiniEqualizer(g, musicCard.Right - Px(42), musicCard.Y + Px(34), Px(30), Px(14), th.Accent, alpha);
             }
 
@@ -5145,12 +5257,12 @@ namespace MochiNotch
             }
 
             // Affection heart progress bar
-            using (Font cf = UiFont(7.8f, FontStyle.Bold))
+            { Font cf = UiFont(7.8f, FontStyle.Bold);
             using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
             {
                 string affTitle = L("Kasih Sayang ♥ ", "Affection ♥ ", "仲良し度 ♥ ", "호감도 ♥ ") + affectionPoints + "%";
                 g.DrawString(affTitle, cf, tb, careCard.X + Px(10), careCard.Y + Px(8));
-            }
+            } }
             RectangleF barBg = new RectangleF(careCard.X + Px(10), careCard.Y + Px(26), careCard.Width - Px(20), Px(7));
             DrawCuteProgressBar(g, th, barBg, affectionPoints / 100f, alpha);
 
@@ -5180,8 +5292,8 @@ namespace MochiNotch
                     : L("Fokus", "Focus", "集中", "집중");
 
             string clock = string.Format("{0:00}:{1:00}", pomoRemainSec / 60, pomoRemainSec % 60);
-            using (Font bigF = UiFont(20f, FontStyle.Bold))
-            using (Font subF = UiFont(8.3f, FontStyle.Bold))
+            { Font bigF = UiFont(20f, FontStyle.Bold);
+            { Font subF = UiFont(8.3f, FontStyle.Bold);
             using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             using (SolidBrush ab = new SolidBrush(WithAlpha(th.Accent, alpha)))
             {
@@ -5191,7 +5303,7 @@ namespace MochiNotch
                     ? L("Sedang ", "Active ", "実行中: ", "진행 중: ")
                     : L("Siap ", "Ready ", "準備OK: ", "준비: ")) + modeLoc + " ♥";
                 g.DrawString(status, subF, ab, area.X + Px(30), area.Y + Px(48));
-            }
+            } } }
 
             float pct = pomoTotalSec > 0 ? 1f - ((float)pomoRemainSec / pomoTotalSec) : 0f;
             DrawCuteProgressBar(g, th, new RectangleF(area.X + Px(16), area.Y + Px(71), Px(115), Px(8)), pct, alpha);
@@ -5303,11 +5415,11 @@ namespace MochiNotch
                 string weatherTxt = GetWeatherSymbolText() + " " + Math.Round(weatherTempC).ToString("0") + "°"
                     + (!string.IsNullOrEmpty(GetWeatherLocationText()) ? " • " + GetWeatherLocationText() : "")
                     + " • " + GetWeatherConditionText();
-                using (Font wf = UiFont(7.8f, FontStyle.Bold))
+                { Font wf = UiFont(7.8f, FontStyle.Bold);
                 using (SolidBrush wb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
                 {
                     float maxW = Math.Max(Px(60), otaBtnR.X - verTextX - Px(30));
-                    using (StringFormat wFmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                    StringFormat wFmt = fmtNearTopEllipsisNoWrap;
                     {
                         g.DrawString(weatherTxt, wf, wb, new RectangleF(verTextX, otaCardR.Y + Px(5), maxW, Px(14)), wFmt);
                     }
@@ -5317,7 +5429,7 @@ namespace MochiNotch
                     hitZones.Add(new HitZone("weather_refresh", refreshR));
                     DrawActionButton(g, th, refreshR, "↻", hoveredZoneId == "weather_refresh", weatherIsFetching, alpha, 9f);
                     verTextX = refreshR.Right + Px(7);
-                }
+                } }
             }
 
             string verStatus = otaUpdateAvailable
@@ -5327,12 +5439,12 @@ namespace MochiNotch
                     "♥ 새 릴리스: v" + otaLatestVersion)
                 : ("MochiNotch v" + AppVersionString + (otaCheckedOnce ? L(" • Terbaru ♥", " • Up to date ♥", " • 最新 ♥", " • 최신 ♥") : " • GitHub OTA"));
 
-            using (Font vf = UiFont(7.5f, FontStyle.Bold))
+            { Font vf = UiFont(7.5f, FontStyle.Bold);
             using (SolidBrush vb = new SolidBrush(WithAlpha(otaUpdateAvailable ? th.Accent : th.TextSecondary, alpha)))
             {
                 if (weatherReady)
                 {
-                    using (StringFormat vFmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                    StringFormat vFmt = fmtNearTopEllipsisNoWrap;
                     {
                         float vMaxW = Math.Max(Px(20), otaBtnR.X - verTextX - Px(6));
                         g.DrawString(verStatus, vf, vb, new RectangleF(verTextX, otaCardR.Y + Px(5), vMaxW, Px(14)), vFmt);
@@ -5342,7 +5454,7 @@ namespace MochiNotch
                 {
                     g.DrawString(verStatus, vf, vb, otaCardR.X + Px(10), otaCardR.Y + Px(5));
                 }
-            }
+            } }
             hitZones.Add(new HitZone("btn_ota", otaBtnR));
             string otaBtnTxt;
             if (otaIsDownloading)
@@ -5367,14 +5479,14 @@ namespace MochiNotch
 
             float padX = card.X + Px(9);
             float innerW = card.Width - Px(18);
-            using (Font lf = UiFont(7.4f, FontStyle.Bold))
+            { Font lf = UiFont(7.4f, FontStyle.Bold);
             using (SolidBrush lb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
             using (SolidBrush vb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             {
                 g.DrawString(label, lf, lb, padX, card.Y + Px(4.5f));
                 SizeF vs = g.MeasureString(val, lf);
                 g.DrawString(val, lf, vb, padX + innerW - vs.Width, card.Y + Px(4.5f));
-            }
+            } }
             DrawCuteProgressBar(g, th, new RectangleF(padX, card.Bottom - Px(9.5f), innerW, Px(5f)), ratio, alpha);
         }
 
@@ -5409,21 +5521,21 @@ namespace MochiNotch
             if (id == "btn_ota")
             {
                 string otaShort = otaIsDownloading ? (otaDownloadPercent + "%") : "OTA";
-                using (Font of = UiFont(7.1f, FontStyle.Bold))
+                { Font of = UiFont(7.1f, FontStyle.Bold);
                 using (SolidBrush ob = new SolidBrush(WithAlpha(th.Accent, alpha)))
                 {
-                    StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                    StringFormat sf = fmtCenterCenter;
                     g.DrawString(otaShort, of, ob, r, sf);
-                }
+                } }
             }
             else if (id == "btn_lang")
             {
-                using (Font lf = UiFont(7.3f, FontStyle.Bold))
+                { Font lf = UiFont(7.3f, FontStyle.Bold);
                 using (SolidBrush lb = new SolidBrush(fg))
                 {
-                    StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                    StringFormat sf = fmtCenterCenter;
                     g.DrawString(Loc.LangCodes[langIndex], lf, lb, r, sf);
-                }
+                } }
             }
             else if (id == "btn_close")
             {
@@ -5585,7 +5697,7 @@ namespace MochiNotch
             using (GraphicsPath p = BuildRoundRect(r, Px(9)))
             using (SolidBrush b = new SolidBrush(WithAlpha(bg, alpha)))
             using (Pen border = new Pen(WithAlpha(th.Accent, alpha * (hover ? 0.65f : 0.22f)), Px(1f)))
-            using (Font f = UiFont(8.0f, FontStyle.Bold))
+            { Font f = UiFont(8.0f, FontStyle.Bold);
             using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             {
                 g.FillPath(b, p);
@@ -5599,9 +5711,9 @@ namespace MochiNotch
                     DrawDangoVector(g, iconX, iconY, Px(5.2f), alpha);
 
                 RectangleF textR = new RectangleF(r.X + Px(25), r.Y, r.Width - Px(28), r.Height);
-                StringFormat sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
+                StringFormat sf = fmtNearCenter;
                 g.DrawString(text, f, tb, textR, sf);
-            }
+            } }
         }
 
         private void DrawStrawberryVector(Graphics g, float cx, float cy, float r, float alpha)
@@ -5668,14 +5780,14 @@ namespace MochiNotch
             using (GraphicsPath p = BuildRoundRect(r, Px(9)))
             using (SolidBrush b = new SolidBrush(WithAlpha(bg, primaryAccent ? alpha * 0.94f : alpha)))
             using (Pen border = new Pen(WithAlpha(th.Accent, alpha * (hover ? 0.65f : 0.22f)), Px(1f)))
-            using (Font f = UiFont(ptSize, FontStyle.Bold))
+            { Font f = UiFont(ptSize, FontStyle.Bold);
             using (SolidBrush tb = new SolidBrush(WithAlpha(fg, alpha)))
             {
                 g.FillPath(b, p);
                 if (!primaryAccent) g.DrawPath(border, p);
-                StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                StringFormat sf = fmtCenterCenter;
                 g.DrawString(text, f, tb, r, sf);
-            }
+            } }
         }
 
         private void DrawMiniEqualizer(Graphics g, float x, float midY, float w, float maxH, Color color, float alpha)
@@ -5936,11 +6048,11 @@ namespace MochiNotch
                 }
                 else
                 {
-                    using (Font pf = UiFont(p.Size, FontStyle.Bold))
+                    { Font pf = UiFont(p.Size, FontStyle.Bold);
                     using (SolidBrush pb = new SolidBrush(WithAlpha(p.Color, a)))
                     {
                         g.DrawString(p.Symbol, pf, pb, p.X, p.Y);
-                    }
+                    } }
                 }
             }
         }
@@ -5961,20 +6073,64 @@ namespace MochiNotch
                 (int)Math.Round(a.B + (b.B - a.B) * k));
         }
 
+        // v1.12.14 RAM fix: releases the cached layered-window DC/DIBSection (created in
+        // PushBitmapToLayeredWindow). Safe to call repeatedly / when never created.
+        private void ReleaseLayeredCache()
+        {
+            try { if (layeredGraphics != null) layeredGraphics.Dispose(); } catch { }
+            layeredGraphics = null;
+            if (layeredMemDc != IntPtr.Zero && layeredOldBitmap != IntPtr.Zero)
+            {
+                try { NativeMethods.SelectObject(layeredMemDc, layeredOldBitmap); } catch { }
+            }
+            layeredOldBitmap = IntPtr.Zero;
+            if (layeredBitmap != IntPtr.Zero)
+            {
+                try { NativeMethods.DeleteObject(layeredBitmap); } catch { }
+                layeredBitmap = IntPtr.Zero;
+            }
+            if (layeredMemDc != IntPtr.Zero)
+            {
+                try { NativeMethods.DeleteDC(layeredMemDc); } catch { }
+                layeredMemDc = IntPtr.Zero;
+            }
+        }
+
+        private bool TryInitLayeredCache(Bitmap bmp, IntPtr screenDc)
+        {
+            layeredMemDc = NativeMethods.CreateCompatibleDC(screenDc);
+            if (layeredMemDc == IntPtr.Zero) return false;
+
+            NativeMethods.BITMAPINFO bmi = new NativeMethods.BITMAPINFO();
+            bmi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(NativeMethods.BITMAPINFOHEADER));
+            bmi.bmiHeader.biWidth = bmp.Width;
+            bmi.bmiHeader.biHeight = -bmp.Height; // top-down rows
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = NativeMethods.BI_RGB;
+
+            IntPtr bits;
+            layeredBitmap = NativeMethods.CreateDIBSection(layeredMemDc, ref bmi, NativeMethods.DIB_RGB_COLORS, out bits, IntPtr.Zero, 0);
+            if (layeredBitmap == IntPtr.Zero)
+            {
+                ReleaseLayeredCache();
+                return false;
+            }
+
+            layeredOldBitmap = NativeMethods.SelectObject(layeredMemDc, layeredBitmap);
+            layeredGraphics = Graphics.FromHdc(layeredMemDc);
+            layeredGraphics.Clear(Color.Transparent);
+            return true;
+        }
+
         private void PushBitmapToLayeredWindow(Bitmap bmp)
         {
             if (!IsHandleCreated || IsDisposed) return;
 
             IntPtr screenDc = NativeMethods.GetDC(IntPtr.Zero);
-            IntPtr memDc = NativeMethods.CreateCompatibleDC(screenDc);
-            IntPtr hBitmap = IntPtr.Zero;
-            IntPtr oldBitmap = IntPtr.Zero;
 
             try
             {
-                hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
-                oldBitmap = NativeMethods.SelectObject(memDc, hBitmap);
-
                 NativeMethods.SIZE size = new NativeMethods.SIZE(bmp.Width, bmp.Height);
                 NativeMethods.POINT ptSrc = new NativeMethods.POINT(0, 0);
                 NativeMethods.POINT ptDst = new NativeMethods.POINT(Left, Top);
@@ -5986,18 +6142,56 @@ namespace MochiNotch
                     AlphaFormat = NativeMethods.AC_SRC_ALPHA
                 };
 
-                NativeMethods.UpdateLayeredWindow(
-                    Handle, screenDc, ref ptDst, ref size,
-                    memDc, ref ptSrc, 0, ref blend, NativeMethods.ULW_ALPHA);
+                bool pushed = false;
+                try
+                {
+                    if (layeredMemDc == IntPtr.Zero)
+                        TryInitLayeredCache(bmp, screenDc);
+
+                    if (layeredMemDc != IntPtr.Zero && layeredGraphics != null)
+                    {
+                        // Clear first so transparent pixels replace (not blend with) last frame.
+                        layeredGraphics.Clear(Color.Transparent);
+                        layeredGraphics.DrawImage(bmp, 0, 0);
+                        NativeMethods.UpdateLayeredWindow(
+                            Handle, screenDc, ref ptDst, ref size,
+                            layeredMemDc, ref ptSrc, 0, ref blend, NativeMethods.ULW_ALPHA);
+                        pushed = true;
+                    }
+                }
+                catch
+                {
+                    pushed = false;
+                    ReleaseLayeredCache();
+                }
+
+                if (!pushed)
+                {
+                    // Fallback: original per-frame GetHbitmap path (only if DIBSection failed).
+                    IntPtr memDc = NativeMethods.CreateCompatibleDC(screenDc);
+                    IntPtr hBitmap = IntPtr.Zero;
+                    IntPtr oldBitmap = IntPtr.Zero;
+                    try
+                    {
+                        hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
+                        oldBitmap = NativeMethods.SelectObject(memDc, hBitmap);
+                        NativeMethods.UpdateLayeredWindow(
+                            Handle, screenDc, ref ptDst, ref size,
+                            memDc, ref ptSrc, 0, ref blend, NativeMethods.ULW_ALPHA);
+                    }
+                    finally
+                    {
+                        if (oldBitmap != IntPtr.Zero)
+                            NativeMethods.SelectObject(memDc, oldBitmap);
+                        if (hBitmap != IntPtr.Zero)
+                            NativeMethods.DeleteObject(hBitmap);
+                        if (memDc != IntPtr.Zero)
+                            NativeMethods.DeleteDC(memDc);
+                    }
+                }
             }
             finally
             {
-                if (oldBitmap != IntPtr.Zero)
-                    NativeMethods.SelectObject(memDc, oldBitmap);
-                if (hBitmap != IntPtr.Zero)
-                    NativeMethods.DeleteObject(hBitmap);
-                if (memDc != IntPtr.Zero)
-                    NativeMethods.DeleteDC(memDc);
                 if (screenDc != IntPtr.Zero)
                     NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
             }
@@ -8806,28 +9000,28 @@ namespace MochiNotch
             using (GraphicsPath pp = BuildRoundRect(pillR, Px(10)))
             using (SolidBrush pb = new SolidBrush(WithAlpha(Color.FromArgb(52, activeHwEventColor.R, activeHwEventColor.G, activeHwEventColor.B), effAlpha)))
             using (Pen ppen = new Pen(WithAlpha(activeHwEventColor, effAlpha * 0.65f), Px(1f)))
-            using (Font bf = UiFont(7.8f, FontStyle.Bold))
+            { Font bf = UiFont(7.8f, FontStyle.Bold);
             using (SolidBrush bb = new SolidBrush(WithAlpha(activeHwEventColor, effAlpha)))
             {
                 g.FillPath(pb, pp);
                 g.DrawPath(ppen, pp);
-                StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                StringFormat cfmt = fmtCenterCenter;
                 g.DrawString(activeHwEventBadge, bf, bb, pillR, cfmt);
-            }
+            } }
 
             // Center Title & Subtitle
             float txtX = iconCX + Px(22);
             float txtW = Math.Max(Px(60), pillR.X - txtX - Px(8));
             float slideY = (1f - (1f - (float)Math.Pow(1f - popIn, 3.0))) * Px(5f);
-            using (Font tf = UiFont(8.8f, FontStyle.Bold))
-            using (Font sf = UiFont(7.3f, FontStyle.Bold))
+            { Font tf = UiFont(8.8f, FontStyle.Bold);
+            { Font sf = UiFont(7.3f, FontStyle.Bold);
             using (SolidBrush tb = new SolidBrush(WithAlpha(th.TextPrimary, effAlpha)))
             using (SolidBrush sb = new SolidBrush(WithAlpha(activeHwEventColor, effAlpha * 0.92f)))
             {
-                StringFormat el = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+                StringFormat el = fmtNearTopEllipsisNoWrap;
                 g.DrawString(activeHwEventTitle, tf, tb, new RectangleF(txtX, midY - Px(15) + slideY, txtW, Px(16)), el);
                 g.DrawString(activeHwEventSub, sf, sb, new RectangleF(txtX, midY + Px(1) + slideY, txtW, Px(15)), el);
-            }
+            } } }
 
             // Sleek shrinking bottom time-progress glow bar
             float remainFrac = Math.Max(0f, Math.Min(1f, hwEventTimer / HwEventDurationSec));
@@ -9273,7 +9467,7 @@ namespace MochiNotch
                         Text = L("Tanggal: ", "Date: ", "日付: ", "날짜: ") + calSelectedDate.ToString("ddd, dd MMM yyyy"),
                         Location = new Point(16, 14),
                         Size = new Size(308, 20),
-                        Font = UiFont(9.5f, FontStyle.Bold),
+                        Font = UiFontOwned(9.5f, FontStyle.Bold),
                         ForeColor = th.Accent
                     };
                     Label lblTitle = new Label
@@ -9281,13 +9475,13 @@ namespace MochiNotch
                         Text = L("Nama Aktivitas / Pengingat:", "Activity / Reminder Title:", "予定タイトル:", "활동 / 알림 제목:"),
                         Location = new Point(16, 40),
                         Size = new Size(308, 18),
-                        Font = UiFont(8.5f)
+                        Font = UiFontOwned(8.5f)
                     };
                     TextBox txtTitle = new TextBox
                     {
                         Location = new Point(16, 61),
                         Size = new Size(308, 24),
-                        Font = UiFont(9.5f),
+                        Font = UiFontOwned(9.5f),
                         BackColor = Color.FromArgb(44, 36, 58),
                         ForeColor = Color.White,
                         BorderStyle = BorderStyle.FixedSingle
@@ -9298,7 +9492,7 @@ namespace MochiNotch
                         Text = L("Atur Jam Notif:", "Reminder Time:", "通知時刻:", "알림 시간:"),
                         Location = new Point(16, 97),
                         Size = new Size(132, 22),
-                        Font = UiFont(8.8f),
+                        Font = UiFontOwned(8.8f),
                         Checked = false
                     };
                     DateTimePicker dtpTime = new DateTimePicker
@@ -9322,7 +9516,7 @@ namespace MochiNotch
                         BackColor = th.Accent,
                         ForeColor = Color.FromArgb(24, 16, 28),
                         FlatStyle = FlatStyle.Flat,
-                        Font = UiFont(9f, FontStyle.Bold)
+                        Font = UiFontOwned(9f, FontStyle.Bold)
                     };
                     btnSave.FlatAppearance.BorderSize = 0;
 
@@ -9335,7 +9529,7 @@ namespace MochiNotch
                         BackColor = Color.FromArgb(56, 48, 70),
                         ForeColor = Color.White,
                         FlatStyle = FlatStyle.Flat,
-                        Font = UiFont(9f)
+                        Font = UiFontOwned(9f)
                     };
                     btnCancel.FlatAppearance.BorderSize = 0;
 
@@ -9414,15 +9608,15 @@ namespace MochiNotch
             hitZones.Add(new HitZone("cal_next_month", nextR));
             hitZones.Add(new HitZone("cal_today", monthR));
 
-            using (Font nf = UiFont(7.3f, FontStyle.Bold))
+            { Font nf = UiFont(7.3f, FontStyle.Bold);
             using (SolidBrush nb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             using (SolidBrush ab = new SolidBrush(WithAlpha(th.Accent, alpha)))
             {
-                StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                StringFormat cfmt = fmtCenterCenter;
                 g.DrawString("<", nf, hoveredZoneId == "cal_prev_month" ? ab : nb, prevR, cfmt);
                 g.DrawString(">", nf, hoveredZoneId == "cal_next_month" ? ab : nb, nextR, cfmt);
                 g.DrawString(calDisplayMonth.ToString("MMM yyyy"), nf, hoveredZoneId == "cal_today" ? ab : nb, monthR, cfmt);
-            }
+            } }
 
             string[] wkLabels =
             {
@@ -9436,24 +9630,24 @@ namespace MochiNotch
             };
             float colW = cw / 7f;
             float wkY = navY + navH + Px(1);
-            using (Font wf = UiFont(6.2f, FontStyle.Bold))
+            { Font wf = UiFont(6.2f, FontStyle.Bold);
             using (SolidBrush wb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * 0.85f)))
             {
-                StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                StringFormat cfmt = fmtCenterCenter;
                 for (int c = 0; c < 7; c++)
                 {
                     g.DrawString(wkLabels[c], wf, wb, new RectangleF(cx + c * colW, wkY, colW, Px(10)), cfmt);
                 }
-            }
+            } }
 
             DateTime firstDay = new DateTime(calDisplayMonth.Year, calDisplayMonth.Month, 1);
             int startOffset = (int)firstDay.DayOfWeek; // 0=Sunday
             DateTime gridStart = firstDay.AddDays(-startOffset);
             float gridTop = wkY + Px(10.5f);
             float rowH = Px(11.2f);
-            using (Font df = UiFont(6.6f, FontStyle.Bold))
+            { Font df = UiFont(6.6f, FontStyle.Bold);
             {
-                StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                StringFormat cfmt = fmtCenterCenter;
                 for (int r = 0; r < 6; r++)
                 {
                     for (int c = 0; c < 7; c++)
@@ -9515,7 +9709,7 @@ namespace MochiNotch
                         }
                     }
                 }
-            }
+            } }
 
             // --- RIGHT: SELECTED DATE ACTIVITIES ---
             float ax = actCard.X + Px(8);
@@ -9532,31 +9726,31 @@ namespace MochiNotch
             hitZones.Add(new HitZone("cal_add", addBtn));
             using (GraphicsPath ap2 = BuildRoundRect(addBtn, Px(8)))
             using (SolidBrush ab2 = new SolidBrush(WithAlpha(hoveredZoneId == "cal_add" ? th.Accent : th.AccentSoft, alpha)))
-            using (Font hf = UiFont(7.6f, FontStyle.Bold))
-            using (Font bf = UiFont(7.1f, FontStyle.Bold))
+            { Font hf = UiFont(7.6f, FontStyle.Bold);
+            { Font bf = UiFont(7.1f, FontStyle.Bold);
             using (SolidBrush hb = new SolidBrush(WithAlpha(th.TextPrimary, alpha)))
             using (SolidBrush abTxt = new SolidBrush(WithAlpha(hoveredZoneId == "cal_add" ? Color.FromArgb(24, 16, 28) : th.Accent, alpha)))
             {
                 g.DrawString(dayHeader + " (" + dayList.Count + ")", hf, hb, new RectangleF(ax, topY, aw - Px(64), Px(18)));
                 g.FillPath(ab2, ap2);
-                StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                StringFormat cfmt = fmtCenterCenter;
                 g.DrawString(L("+ Tambah", "+ Add", "+ 追加", "+ 추가"), bf, abTxt, addBtn, cfmt);
-            }
+            } } }
 
             float listY = topY + Px(21);
             if (dayList.Count == 0)
             {
-                using (Font ef = UiFont(7.6f, FontStyle.Regular))
+                { Font ef = UiFont(7.6f, FontStyle.Regular);
                 using (SolidBrush eb = new SolidBrush(WithAlpha(th.TextSecondary, alpha * 0.85f)))
                 {
-                    StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                    StringFormat cfmt = fmtCenterCenter;
                     g.DrawString(
                         L("Belum ada aktivitas di tanggal ini~\nKlik '+ Tambah' untuk buat pengingat!",
                           "No activities on this date~\nClick '+ Add' to schedule a reminder!",
                           "この日の予定はありません~\n「+ 追加」から登録できるよ！",
                           "이 날짜에 일정이 없어요~\n'+ 추가'를 눌러 알림을 등록해보세요!"),
                         ef, eb, new RectangleF(ax, listY, aw, Px(64)), cfmt);
-                }
+                } }
                 return;
             }
 
@@ -9581,14 +9775,14 @@ namespace MochiNotch
                     g.FillPath(rb, rp);
                 }
 
-                using (Font cf = UiFont(8.0f, FontStyle.Bold))
+                { Font cf = UiFont(8.0f, FontStyle.Bold);
                 using (SolidBrush cbTxt = new SolidBrush(WithAlpha(act.IsDone ? Color.FromArgb(118, 232, 168) : th.Accent, alpha)))
                 using (SolidBrush dbTxt = new SolidBrush(WithAlpha(hoveredZoneId == ("cal_del_" + act.Id) ? Color.FromArgb(255, 118, 144) : th.TextSecondary, alpha)))
                 {
-                    StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                    StringFormat cfmt = fmtCenterCenter;
                     g.DrawString(act.IsDone ? "✓" : "○", cf, cbTxt, chkR, cfmt);
                     g.DrawString("×", cf, dbTxt, delR, cfmt);
-                }
+                } }
 
                 float textLeft = chkR.Right + Px(3);
                 if (!string.IsNullOrEmpty(act.TimeText))
@@ -9596,23 +9790,23 @@ namespace MochiNotch
                     RectangleF timePill = new RectangleF(textLeft, ry + Px(3), Px(34), Px(15));
                     using (GraphicsPath tp = BuildRoundRect(timePill, Px(5)))
                     using (SolidBrush tpb = new SolidBrush(WithAlpha(th.AccentSoft, alpha)))
-                    using (Font tf = UiFont(6.6f, FontStyle.Bold))
+                    { Font tf = UiFont(6.6f, FontStyle.Bold);
                     using (SolidBrush ttb = new SolidBrush(WithAlpha(th.Accent, alpha)))
                     {
                         g.FillPath(tpb, tp);
-                        StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                        StringFormat cfmt = fmtCenterCenter;
                         g.DrawString(act.TimeText, tf, ttb, timePill, cfmt);
-                    }
+                    } }
                     textLeft = timePill.Right + Px(4);
                 }
 
                 RectangleF titleR = new RectangleF(textLeft, ry + Px(2), Math.Max(Px(30), delR.X - textLeft - Px(2)), Px(17));
-                using (Font tf = UiFont(7.4f, act.IsDone ? FontStyle.Strikeout : FontStyle.Regular))
+                { Font tf = UiFont(7.4f, act.IsDone ? FontStyle.Strikeout : FontStyle.Regular);
                 using (SolidBrush tb = new SolidBrush(WithAlpha(act.IsDone ? th.TextSecondary : th.TextPrimary, alpha)))
                 {
-                    StringFormat lfmt = new StringFormat { LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
+                    StringFormat lfmt = fmtNearCenterEllipsisNoWrap;
                     g.DrawString(act.Title, tf, tb, titleR, lfmt);
-                }
+                } }
             }
 
             if (hasMore)
@@ -9621,13 +9815,13 @@ namespace MochiNotch
                 RectangleF dnR = new RectangleF(actCard.Right - Px(20), listY + Px(34), Px(14), Px(30));
                 hitZones.Add(new HitZone("cal_scroll_up", upR));
                 hitZones.Add(new HitZone("cal_scroll_down", dnR));
-                using (Font sf = UiFont(6.8f, FontStyle.Bold))
+                { Font sf = UiFont(6.8f, FontStyle.Bold);
                 using (SolidBrush sb = new SolidBrush(WithAlpha(th.TextSecondary, alpha)))
                 {
-                    StringFormat cfmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                    StringFormat cfmt = fmtCenterCenter;
                     g.DrawString("▲", sf, sb, upR, cfmt);
                     g.DrawString("▼", sf, sb, dnR, cfmt);
-                }
+                } }
             }
         }
 
@@ -10644,6 +10838,8 @@ namespace MochiNotch
                 if (fontPetLevel != null) fontPetLevel.Dispose();
                 if (fontSpeech != null) fontSpeech.Dispose();
                 if (fontTabBar != null) fontTabBar.Dispose();
+                ClearFontCache(); // v1.12.14: frees shared cached Fonts (the 4 fields above are in the cache too)
+                ReleaseLayeredCache(); // v1.12.14: frees cached memDC + DIBSection
                 if (surfaceBmp != null) surfaceBmp.Dispose();
                 for (int i = 0; i < droppedFiles.Count; i++)
                     droppedFiles[i].Dispose();
