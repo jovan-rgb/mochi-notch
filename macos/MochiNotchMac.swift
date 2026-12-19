@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.12.15"
+let AppVersionString = "1.12.16"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -3282,7 +3282,8 @@ final class MochiNotchController: NSObject {
                 : L("Klik aku ♥", "Click me ♥", "クリック ♥", "클릭해줘 ♥")
             let hf = NSFont.systemFont(ofSize: 10.5, weight: .bold)
             let hs = measureText(hint, font: hf)
-            let maxPW = max(80, right - (tx + ts.width + 16) - 14)
+            // v1.12.16: cap by the date-aware clock block right, not clock width (hover pill anchored right could overlap the date)
+            let maxPW = max(80, right - (clockBlockRight + 16) - 14)
             let pillW = min(maxPW, hs.width + 18)
             let pill = CGRect(x: right - pillW - 14, y: midY - 11, width: pillW, height: 22)
             fillRoundRect(ctx, pill, radius: 11, fill: th.accentSoft.withFactor(alpha))

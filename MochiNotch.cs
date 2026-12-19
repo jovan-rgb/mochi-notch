@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.15.0")]
+[assembly: AssemblyVersion("1.12.16.0")]
 
 namespace MochiNotch
 {
@@ -969,7 +969,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.15";
+        public const string AppVersionString = "1.12.16";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -4186,7 +4186,8 @@ namespace MochiNotch
                     { Font hf = UiFont(8.2f, FontStyle.Bold);
                     {
                         SizeF hs = g.MeasureString(hint, hf);
-                        float maxPillW = Math.Max(Px(80), right - (tx + ts.Width + Px(14)) - Px(14));
+                        // v1.12.16: cap by the date-aware clock block right, not clock width (hover pill anchored right could overlap the date)
+                        float maxPillW = Math.Max(Px(80), right - (clockBlockRight + Px(14)) - Px(14));
                         float pillW = Math.Min(maxPillW, hs.Width + Px(14));
                         RectangleF pill = new RectangleF(right - pillW - Px(14), midY - Px(11), pillW, Px(22));
                         using (GraphicsPath pp = BuildRoundRect(pill, Px(11)))
