@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.14.0")]
+[assembly: AssemblyVersion("1.12.15.0")]
 
 namespace MochiNotch
 {
@@ -969,7 +969,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.14";
+        public const string AppVersionString = "1.12.15";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -4165,11 +4165,16 @@ namespace MochiNotch
                 float tx = left + Px(52);
                 float timeY = midY - ts.Height * 0.5f - Px(6f);
                 g.DrawString(timeStr, timeFont, tb, tx, timeY);
+                float dateW = 0f;
                 { Font dateFont = UiFont(7.2f, FontStyle.Regular);
                 using (SolidBrush db = new SolidBrush(WithAlpha(th.TextSecondary, alphaFactor * 0.92f)))
                 {
-                    g.DrawString(GetCompactDateString(), dateFont, db, tx + Px(1f), timeY + ts.Height + Px(1f));
+                    string compactDateText = GetCompactDateString();
+                    dateW = g.MeasureString(compactDateText, dateFont).Width;
+                    g.DrawString(compactDateText, dateFont, db, tx + Px(1f), timeY + ts.Height + Px(1f));
                 } }
+                // Right edge of the wider of clock/date — lyric pill starts after this (v1.12.15)
+                float clockBlockRight = tx + Math.Max(ts.Width, dateW + Px(1f));
 
                 if (isHovering && !isExpanded && w > Px(275))
                 {
@@ -4220,7 +4225,7 @@ namespace MochiNotch
                     float eqRight = right - Px(14);
                     DrawMiniEqualizer(g, eqRight - Px(24), midY, Px(22), Px(13), th.Accent, alphaFactor);
 
-                    float pillLeft = tx + ts.Width + Px(8);
+                    float pillLeft = clockBlockRight + Px(8);
                     float pillRight = eqRight - Px(30);
                     float pillW = Math.Max(Px(60), pillRight - pillLeft);
                     RectangleF pill = new RectangleF(pillLeft, midY - Px(10.5f), pillW, Px(21));

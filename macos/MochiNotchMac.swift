@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.12.14"
+let AppVersionString = "1.12.15"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -3264,7 +3264,12 @@ final class MochiNotchController: NSObject {
         let dateFmt = DateFormatter()
         dateFmt.locale = Locale(identifier: langIndex == 1 ? "en_US" : (langIndex == 2 ? "ja_JP" : (langIndex == 3 ? "ko_KR" : "id_ID")))
         dateFmt.dateFormat = "EEE, d MMM yyyy"
-        drawText(dateFmt.string(from: Date()), in: CGRect(x: tx + 1, y: 28, width: 150, height: 13), font: NSFont.systemFont(ofSize: 9.5), color: th.textSecondary.withFactor(alpha * 0.92))
+        let dateStr = dateFmt.string(from: Date())
+        let dateFont = NSFont.systemFont(ofSize: 9.5)
+        let dateW = measureText(dateStr, font: dateFont).width
+        drawText(dateStr, in: CGRect(x: tx + 1, y: 28, width: 150, height: 13), font: dateFont, color: th.textSecondary.withFactor(alpha * 0.92))
+        // Right edge of the wider of clock/date — lyric pill starts after this (v1.12.15)
+        let clockBlockRight = tx + max(ts.width, dateW + 1)
 
         mediaLock.lock()
         let npTitle = nowPlayingTitle
@@ -3294,7 +3299,7 @@ final class MochiNotchController: NSObject {
             let eqRight = right - 14
             drawMiniEqualizer(ctx: ctx, x: eqRight - 24, midY: midY, w: 22, maxH: 13, color: th.accent, alpha: alpha)
 
-            let pillLeft = max(tx + ts.width + 8, (hardwareNotchWidth > 0 ? (cx + hardwareNotchWidth * 0.5 + 6) : (tx + ts.width + 8)))
+            let pillLeft = max(clockBlockRight + 8, (hardwareNotchWidth > 0 ? (cx + hardwareNotchWidth * 0.5 + 6) : (clockBlockRight + 8)))
             let pillRight = eqRight - 30
             if pillRight - pillLeft >= 55 {
                 let pill = CGRect(x: pillLeft, y: midY - 10.5, width: pillRight - pillLeft, height: 21)
