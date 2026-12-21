@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.12.16"
+let AppVersionString = "1.12.17"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -41,6 +41,7 @@ enum HardwareEventKind: Int {
     case bluetoothDisconnected = 6
     case calendarReminder = 7
     case weatherAlert = 8
+    case batteryLow = 9
 }
 
 struct CalendarActivity: Codable {
@@ -441,6 +442,9 @@ final class MochiNotchController: NSObject {
     var weatherRegion: String = "" // prefecture/state/province from IP geolocation (v1.12.13)
     var weatherCountry: String = ""
     var pendingWeatherAlertDetail: String? = nil
+    var lowBatt20Notified: Bool = false // v1.12.17: see evaluateLowBatteryAlert()
+    var lowBatt10Notified: Bool = false
+    var pendingLowBatteryDetail: String? = nil // background -> main thread balloon notification
     var weatherLat: Double = 0
     var weatherLon: Double = 0
     var weatherHasLocation: Bool = false
@@ -746,7 +750,9 @@ final class MochiNotchController: NSObject {
             (L("• Wi-Fi Tersambung (Connect)", "• Wi-Fi Connected", "• Wi-Fi 接続", "• Wi-Fi 연결됨"), HardwareEventKind.wifiConnected.rawValue),
             (L("× Wi-Fi Terputus (Disconnect)", "× Wi-Fi Disconnected", "× Wi-Fi 切断", "× Wi-Fi 연결 끊김"), HardwareEventKind.wifiDisconnected.rawValue),
             (L("• Bluetooth Tersambung (Connect)", "• Bluetooth Connected", "• Bluetooth 接続", "• Bluetooth 연결됨"), HardwareEventKind.bluetoothConnected.rawValue),
-            (L("× Bluetooth Terputus (Disconnect)", "× Bluetooth Disconnected", "× Bluetooth 切断", "× Bluetooth 연결 해제"), HardwareEventKind.bluetoothDisconnected.rawValue)
+            (L("× Bluetooth Terputus (Disconnect)", "× Bluetooth Disconnected", "× Bluetooth 切断", "× Bluetooth 연결 해제"), HardwareEventKind.bluetoothDisconnected.rawValue),
+            (L("🔋 Baterai Lemah (20%)", "🔋 Low Battery (20%)", "🔋 バッテリー残量低下 (20%)", "🔋 배터리 부족 (20%)"), HardwareEventKind.batteryLow.rawValue),
+            (L("⚠ Baterai Kritis (10%)", "⚠ Critical Battery (10%)", "⚠ バッテリー残量わずか (10%)", "⚠ 배터리 매우 부족 (10%)"), HardwareEventKind.batteryLow.rawValue + 100)
         ]
         for (lbl, tagVal) in animChoices {
             let sub = NSMenuItem(title: lbl, action: #selector(menuPreviewHwAnim(_:)), keyEquivalent: "")
@@ -849,10 +855,12 @@ final class MochiNotchController: NSObject {
     }
 
     @objc private func menuPreviewHwAnim(_ sender: NSMenuItem) {
-        guard let kind = HardwareEventKind(rawValue: sender.tag) else { return }
+        let isCriticalPreview = (sender.tag == HardwareEventKind.batteryLow.rawValue + 100)
+        guard let kind = HardwareEventKind(rawValue: isCriticalPreview ? HardwareEventKind.batteryLow.rawValue : sender.tag) else { return }
         let detail: String
         switch kind {
         case .chargerPlugged, .chargerUnplugged: detail = "\(batteryPercent)%"
+        case .batteryLow: detail = isCriticalPreview ? "10" : "20"
         case .wifiConnected: detail = "Wi-Fi 5G"
         case .bluetoothConnected, .bluetoothDisconnected: detail = "AirPods"
         default: detail = ""
@@ -1125,6 +1133,14 @@ final class MochiNotchController: NSObject {
             sendMacNotification(
                 title: L("MochiNotch • Info Cuaca", "MochiNotch • Weather Info", "MochiNotch • 天気情報", "MochiNotch • 날씨 정보"),
                 body: wAlert
+            )
+        }
+        if let bAlert = pendingLowBatteryDetail {
+            pendingLowBatteryDetail = nil
+            enqueueHardwareEvent(.batteryLow, detail: bAlert.hasPrefix("Baterai kritis") || bAlert.hasPrefix("Critical") || bAlert.hasPrefix("バッテリー残量わずか") || bAlert.hasPrefix("배터리 매우") ? "10" : "20")
+            sendMacNotification(
+                title: L("MochiNotch • Baterai Lemah", "MochiNotch • Low Battery", "MochiNotch • バッテリー残量低下", "MochiNotch • 배터리 부족"),
+                body: bAlert
             )
         }
 
@@ -1976,6 +1992,42 @@ final class MochiNotchController: NSObject {
 
         // 4. GPU Utilization % & Active GPU Memory via IOKit IOAccelerator (Apple Silicon M1-M4 & Intel/AMD)
         sampleMacGpuStats()
+
+        evaluateLowBatteryAlert()
+    }
+
+    // Low-battery alerts (v1.12.17): fires once per discharging session at <=20% and again at
+    // <=10%. Flags reset when charging starts or the level recovers above 20%, so it never spams
+    // on every stats sample.
+    private func evaluateLowBatteryAlert() {
+        if !hasBattery {
+            lowBatt20Notified = false
+            lowBatt10Notified = false
+            return
+        }
+        if batteryCharging || batteryPercent > 20 {
+            lowBatt20Notified = false
+            lowBatt10Notified = false
+            return
+        }
+        if batteryPercent <= 10 && !lowBatt10Notified {
+            lowBatt10Notified = true
+            lowBatt20Notified = true
+            pendingLowBatteryDetail = L(
+                "Baterai kritis • \(batteryPercent)%! Segera colok charger sekarang juga~ ⚠",
+                "Critical battery • \(batteryPercent)%! Plug in the charger right now~ ⚠",
+                "バッテリー残量わずかです • \(batteryPercent)%！今すぐ充電してください⚠",
+                "배터리 매우 부족 • \(batteryPercent)%! 지금 바로 충전하세요⚠")
+            return
+        }
+        if batteryPercent <= 20 && !lowBatt20Notified {
+            lowBatt20Notified = true
+            pendingLowBatteryDetail = L(
+                "Baterai lemah • \(batteryPercent)% — colok charger sebentar lagi yaa~ 🔋",
+                "Low battery • \(batteryPercent)% — plug in the charger soon~ 🔋",
+                "バッテリー残量低下 • \(batteryPercent)% — もうすぐ充電してね~ 🔋",
+                "배터리 부족 • \(batteryPercent)% — 곧 충전하세요~ 🔋")
+        }
     }
 
     private func sampleMacGpuStats() {
@@ -4027,7 +4079,7 @@ final class MochiNotchController: NSObject {
         hwEventTimer = hwEventDurationSec
         hwEventElapsed = 0
 
-        let positive = (kind == .chargerPlugged || kind == .wifiConnected || kind == .bluetoothConnected || kind == .calendarReminder || kind == .weatherAlert)
+        let positive = (kind == .chargerPlugged || kind == .wifiConnected || kind == .bluetoothConnected || kind == .calendarReminder || kind == .weatherAlert || kind == .batteryLow)
         if positive {
             happyTimer = 2.0
             triggerPetBounce(0.36)
@@ -4084,6 +4136,17 @@ final class MochiNotchController: NSObject {
             activeHwEventTitle = L("Info Cuaca MochiNotch", "MochiNotch Weather Info", "天気情報", "날씨 정보")
             activeHwEventSub = detail.isEmpty ? L("Cuaca berubah, cek tab Sistem yaa~ ☁", "Weather changed, check the System tab~ ☁", "天気が変わったよ~ システムタブを見てね ☁", "날씨가 바뀌었어요~ 시스템 탭을 확인하세요 ☁") : detail
             spawnColoredBurst(color: activeHwEventColor, symbol: "•", count: 6)
+        case .batteryLow:
+            let isCritical = (detail == "10")
+            activeHwEventColor = isCritical ? rgba(255, 82, 82) : rgba(255, 170, 60)
+            activeHwEventBadge = isCritical ? "10%" : "20%"
+            activeHwEventTitle = isCritical
+                ? L("Baterai Kritis • 10% ⚠", "Critical Battery • 10% ⚠", "バッテリー残量わずか • 10% ⚠", "배터리 매우 부족 • 10% ⚠")
+                : L("Baterai Lemah • 20% 🔋", "Low Battery • 20% 🔋", "バッテリー残量低下 • 20% 🔋", "배터리 부족 • 20% 🔋")
+            activeHwEventSub = isCritical
+                ? L("Segera colok charger sekarang juga~ ⚠", "Plug in the charger right now~ ⚠", "今すぐ充電してください⚠", "지금 바로 충전하세요⚠")
+                : L("Colok charger sebentar lagi yaa~ 🔋", "Plug in the charger soon~ 🔋", "もうすぐ充電してね~ 🔋", "곧 충전하세요~ 🔋")
+            spawnColoredBurst(color: activeHwEventColor, symbol: isCritical ? "⚠" : "🔋", count: isCritical ? 9 : 7)
         case .none:
             break
         }
@@ -4290,6 +4353,21 @@ final class MochiNotchController: NSObject {
             ctx.move(to: CGPoint(x: cx + r * 0.42, y: dropY))
             ctx.addLine(to: CGPoint(x: cx + r * 0.30, y: dropY + r * 0.34))
             ctx.strokePath()
+        } else if kind == .batteryLow {
+            // Battery outline with a low flashing fill, no bolt (this is the not-charging warning)
+            let bw = r * 1.02
+            let bh = r * 0.58
+            let batBody = CGRect(x: cx - bw * 0.54, y: cy - bh * 0.5, width: bw, height: bh)
+            ctx.setStrokeColor(rgba(255, 255, 255, 0.92 * alpha).cgColor)
+            ctx.setLineWidth(1.35)
+            ctx.stroke(batBody)
+            ctx.setFillColor(rgba(255, 255, 255, 0.88 * alpha).cgColor)
+            ctx.fill(CGRect(x: batBody.maxX + 1.0, y: cy - bh * 0.24, width: 2.0, height: bh * 0.48))
+            let flash: CGFloat = 0.72 + 0.28 * sin(hwEventElapsed * 9.0)
+            let frac: CGFloat = (activeHwEventBadge == "10%") ? 0.10 : 0.20
+            let innerMaxW = max(2.0, batBody.width - 3.2)
+            ctx.setFillColor(col.withFactor(alpha * flash).cgColor)
+            ctx.fill(CGRect(x: batBody.minX + 1.6, y: batBody.minY + 1.6, width: max(2.0, innerMaxW * frac), height: max(1.0, batBody.height - 3.2)))
         }
         ctx.restoreGState()
     }

@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.16.0")]
+[assembly: AssemblyVersion("1.12.17.0")]
 
 namespace MochiNotch
 {
@@ -646,7 +646,8 @@ namespace MochiNotch
         BluetoothConnected = 5,
         BluetoothDisconnected = 6,
         CalendarReminder = 7,
-        WeatherAlert = 8
+        WeatherAlert = 8,
+        BatteryLow = 9
     }
 
     internal sealed class CalendarActivity
@@ -969,7 +970,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.16";
+        public const string AppVersionString = "1.12.17";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -1098,6 +1099,9 @@ namespace MochiNotch
         private int batteryPercent = 100;
         private bool batteryCharging = true;
         private bool hasBattery = false;
+        private bool lowBatt20Notified = false; // v1.12.17: see EvaluateLowBatteryAlert()
+        private bool lowBatt10Notified = false;
+        private volatile string pendingLowBatteryDetail = null; // background -> UI thread balloon tip
         private int lastKnownAcLineStatus = -1;
         private ulong prevIdle = 0, prevKernel = 0, prevUser = 0;
         private DateTime lastStatsSample = DateTime.MinValue;
@@ -1837,6 +1841,14 @@ namespace MochiNotch
             ToolStripMenuItem prvBtOff = new ToolStripMenuItem(L("× Bluetooth Terputus (Disconnect)", "× Bluetooth Disconnected", "× Bluetooth 切断", "× Bluetooth 연결 해제"));
             prvBtOff.Click += (s, e) => TriggerHardwareEventToast(HardwareEventKind.BluetoothDisconnected, "Wireless Audio");
             animPreviewMenu.DropDownItems.Add(prvBtOff);
+
+            ToolStripMenuItem prvBatt20 = new ToolStripMenuItem(L("🔋 Baterai Lemah (20%)", "🔋 Low Battery (20%)", "🔋 バッテリー残量低下 (20%)", "🔋 배터리 부족 (20%)"));
+            prvBatt20.Click += (s, e) => TriggerHardwareEventToast(HardwareEventKind.BatteryLow, "20");
+            animPreviewMenu.DropDownItems.Add(prvBatt20);
+
+            ToolStripMenuItem prvBatt10 = new ToolStripMenuItem(L("⚠ Baterai Kritis (10%)", "⚠ Critical Battery (10%)", "⚠ バッテリー残量わずか (10%)", "⚠ 배터리 매우 부족 (10%)"));
+            prvBatt10.Click += (s, e) => TriggerHardwareEventToast(HardwareEventKind.BatteryLow, "10");
+            animPreviewMenu.DropDownItems.Add(prvBatt10);
 
             menu.Items.Add(animPreviewMenu);
 
@@ -3214,6 +3226,19 @@ namespace MochiNotch
                 }
                 catch { }
             }
+            string lowBattAlert = pendingLowBatteryDetail;
+            if (!string.IsNullOrEmpty(lowBattAlert))
+            {
+                pendingLowBatteryDetail = null;
+                EnqueueHardwareEvent(HardwareEventKind.BatteryLow, lowBattAlert);
+                try
+                {
+                    if (trayIcon != null)
+                        trayIcon.ShowBalloonTip(7000, L("MochiNotch • Baterai Lemah", "MochiNotch • Low Battery", "MochiNotch • バッテリー残量低下", "MochiNotch • 배터리 부족"), lowBattAlert, ToolTipIcon.Warning);
+                    System.Media.SystemSounds.Exclamation.Play();
+                }
+                catch { }
+            }
 
             // Check cursor proximity & active File/Folder Drag Approach Detector!
             Point screenMouse = Cursor.Position;
@@ -3958,6 +3983,49 @@ namespace MochiNotch
                     lastKnownAcLineStatus = curAc;
                 }
             }
+            EvaluateLowBatteryAlert();
+        }
+
+        // Low-battery alerts (v1.12.17): fires once per discharging session at <=20% and again at
+        // <=10%. Flags reset when charging starts or the level recovers above 20%, so it never
+        // spams on every 2s sample. Called from SampleSystemStats/CheckPowerPlugTransition (UI thread).
+        private void EvaluateLowBatteryAlert()
+        {
+            if (!hasBattery)
+            {
+                lowBatt20Notified = false;
+                lowBatt10Notified = false;
+                return;
+            }
+
+            if (batteryCharging || batteryPercent > 20)
+            {
+                lowBatt20Notified = false;
+                lowBatt10Notified = false;
+                return;
+            }
+
+            if (batteryPercent <= 10 && !lowBatt10Notified)
+            {
+                lowBatt10Notified = true;
+                lowBatt20Notified = true;
+                pendingLowBatteryDetail = L(
+                    "Baterai kritis • " + batteryPercent + "%! Segera colok charger sekarang juga~ ⚠",
+                    "Critical battery • " + batteryPercent + "%! Plug in the charger right now~ ⚠",
+                    "バッテリー残量わずかです • " + batteryPercent + "%！今すぐ充電してください⚠",
+                    "배터리 매우 부족 • " + batteryPercent + "%! 지금 바로 충전하세요⚠");
+                return;
+            }
+
+            if (batteryPercent <= 20 && !lowBatt20Notified)
+            {
+                lowBatt20Notified = true;
+                pendingLowBatteryDetail = L(
+                    "Baterai lemah • " + batteryPercent + "% — colok charger sebentar lagi yaa~ 🔋",
+                    "Low battery • " + batteryPercent + "% — plug in the charger soon~ 🔋",
+                    "バッテリー残量低下 • " + batteryPercent + "% — もうすぐ充電してね~ 🔋",
+                    "배터리 부족 • " + batteryPercent + "% — 곧 충전하세요~ 🔋");
+            }
         }
 
         private void CheckPowerPlugTransition()
@@ -3980,6 +4048,7 @@ namespace MochiNotch
                     lastKnownAcLineStatus = curAc;
                 }
             }
+            EvaluateLowBatteryAlert();
         }
 
         private GraphicsPath BuildNotchPath(float cx, float w, float h, float expandPad)
@@ -8959,6 +9028,19 @@ namespace MochiNotch
                         : L("Cuaca berubah, cek tab Sistem yaa~ ☁", "Weather changed, check the System tab~ ☁", "天気が変わったよ~ システムタブを見てね ☁", "날씨가 바뀌었어요~ 시스템 탭을 확인하세요 ☁");
                     SpawnColoredBurst(activeHwEventColor, "•", 6);
                     break;
+
+                case HardwareEventKind.BatteryLow:
+                    bool isCritical = (detail == "10");
+                    activeHwEventColor = isCritical ? Color.FromArgb(255, 82, 82) : Color.FromArgb(255, 170, 60);
+                    activeHwEventBadge = isCritical ? "10%" : "20%";
+                    activeHwEventTitle = isCritical
+                        ? L("Baterai Kritis • 10% ⚠", "Critical Battery • 10% ⚠", "バッテリー残量わずか • 10% ⚠", "배터리 매우 부족 • 10% ⚠")
+                        : L("Baterai Lemah • 20% 🔋", "Low Battery • 20% 🔋", "バッテリー残量低下 • 20% 🔋", "배터리 부족 • 20% 🔋");
+                    activeHwEventSub = isCritical
+                        ? L("Segera colok charger sekarang juga~ ⚠", "Plug in the charger right now~ ⚠", "今すぐ充電してください⚠", "지금 바로 충전하세요⚠")
+                        : L("Colok charger sebentar lagi yaa~ 🔋", "Plug in the charger soon~ 🔋", "もうすぐ充電してね~ 🔋", "곧 충전하세요~ 🔋");
+                    SpawnColoredBurst(activeHwEventColor, isCritical ? "⚠" : "🔋", isCritical ? 9 : 7);
+                    break;
             }
 
             SetSpeech(activeHwEventTitle + " — " + activeHwEventSub);
@@ -9237,6 +9319,26 @@ namespace MochiNotch
                     g.DrawLine(rainP, cx - r * 0.42f, dropY, cx - r * 0.54f, dropY + r * 0.34f);
                     g.DrawLine(rainP, cx, dropY, cx - r * 0.12f, dropY + r * 0.34f);
                     g.DrawLine(rainP, cx + r * 0.42f, dropY, cx + r * 0.30f, dropY + r * 0.34f);
+                }
+            }
+            else if (kind == HardwareEventKind.BatteryLow)
+            {
+                // Battery outline with a low red/orange fill, no bolt (this is the not-charging warning)
+                float bw = r * 1.02f;
+                float bh = r * 0.58f;
+                RectangleF batBody = new RectangleF(cx - bw * 0.54f, cy - bh * 0.5f, bw, bh);
+                using (Pen bp = new Pen(WithAlpha(Color.White, alpha * 0.92f), Px(1.35f)))
+                using (SolidBrush capB = new SolidBrush(WithAlpha(Color.White, alpha * 0.88f)))
+                {
+                    g.DrawRectangle(bp, batBody.X, batBody.Y, batBody.Width, batBody.Height);
+                    g.FillRectangle(capB, batBody.Right + Px(1.0f), cy - bh * 0.24f, Px(2.0f), bh * 0.48f);
+                }
+                float flash = 0.72f + 0.28f * (float)Math.Sin(elapsed * 9.0f);
+                float frac = (activeHwEventBadge == "10%") ? 0.10f : 0.20f;
+                float innerMaxW = Math.Max(2f, batBody.Width - Px(3.2f));
+                using (SolidBrush fillB = new SolidBrush(WithAlpha(col, alpha * flash)))
+                {
+                    g.FillRectangle(fillB, batBody.X + Px(1.6f), batBody.Y + Px(1.6f), Math.Max(Px(2f), innerMaxW * frac), Math.Max(1f, batBody.Height - Px(3.2f)));
                 }
             }
         }
