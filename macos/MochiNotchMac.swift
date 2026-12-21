@@ -1,4 +1,4 @@
-import Cocoa
+﻿import Cocoa
 import QuartzCore
 import IOKit
 import IOKit.ps
@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.12.17"
+let AppVersionString = "1.12.18"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -751,8 +751,8 @@ final class MochiNotchController: NSObject {
             (L("× Wi-Fi Terputus (Disconnect)", "× Wi-Fi Disconnected", "× Wi-Fi 切断", "× Wi-Fi 연결 끊김"), HardwareEventKind.wifiDisconnected.rawValue),
             (L("• Bluetooth Tersambung (Connect)", "• Bluetooth Connected", "• Bluetooth 接続", "• Bluetooth 연결됨"), HardwareEventKind.bluetoothConnected.rawValue),
             (L("× Bluetooth Terputus (Disconnect)", "× Bluetooth Disconnected", "× Bluetooth 切断", "× Bluetooth 연결 해제"), HardwareEventKind.bluetoothDisconnected.rawValue),
-            (L("🔋 Baterai Lemah (20%)", "🔋 Low Battery (20%)", "🔋 バッテリー残量低下 (20%)", "🔋 배터리 부족 (20%)"), HardwareEventKind.batteryLow.rawValue),
-            (L("⚠ Baterai Kritis (10%)", "⚠ Critical Battery (10%)", "⚠ バッテリー残量わずか (10%)", "⚠ 배터리 매우 부족 (10%)"), HardwareEventKind.batteryLow.rawValue + 100)
+            (L("♥ Baterai Lemah (20%)", "♥ Low Battery (20%)", "♥ バッテリー残量低下 (20%)", "♥ 배터리 부족 (20%)"), HardwareEventKind.batteryLow.rawValue),
+            (L("▲ Baterai Kritis (10%)", "! Critical Battery (10%)", "! バッテリー残量わずか (10%)", "! 배터리 매우 부족 (10%)"), HardwareEventKind.batteryLow.rawValue + 100)
         ]
         for (lbl, tagVal) in animChoices {
             let sub = NSMenuItem(title: lbl, action: #selector(menuPreviewHwAnim(_:)), keyEquivalent: "")
@@ -2014,19 +2014,19 @@ final class MochiNotchController: NSObject {
             lowBatt10Notified = true
             lowBatt20Notified = true
             pendingLowBatteryDetail = L(
-                "Baterai kritis • \(batteryPercent)%! Segera colok charger sekarang juga~ ⚠",
-                "Critical battery • \(batteryPercent)%! Plug in the charger right now~ ⚠",
-                "バッテリー残量わずかです • \(batteryPercent)%！今すぐ充電してください⚠",
-                "배터리 매우 부족 • \(batteryPercent)%! 지금 바로 충전하세요⚠")
+                "Baterai kritis • \(batteryPercent)%! Segera colok charger sekarang juga~!",
+                "Critical battery • \(batteryPercent)%! Plug in the charger right now~!",
+                "バッテリー残量わずかです • \(batteryPercent)%！今すぐ充電してください!",
+                "배터리 매우 부족 • \(batteryPercent)%! 지금 바로 충전하세요!")
             return
         }
         if batteryPercent <= 20 && !lowBatt20Notified {
             lowBatt20Notified = true
             pendingLowBatteryDetail = L(
-                "Baterai lemah • \(batteryPercent)% — colok charger sebentar lagi yaa~ 🔋",
-                "Low battery • \(batteryPercent)% — plug in the charger soon~ 🔋",
-                "バッテリー残量低下 • \(batteryPercent)% — もうすぐ充電してね~ 🔋",
-                "배터리 부족 • \(batteryPercent)% — 곧 충전하세요~ 🔋")
+                "Baterai lemah • \(batteryPercent)% — colok charger sebentar lagi yaa~ ♥",
+                "Low battery • \(batteryPercent)% — plug in the charger soon~ ♥",
+                "バッテリー残量低下 • \(batteryPercent)% — もうすぐ充電してね~ ♥",
+                "배터리 부족 • \(batteryPercent)% — 곧 충전하세요~ ♥")
         }
     }
 
@@ -4141,12 +4141,12 @@ final class MochiNotchController: NSObject {
             activeHwEventColor = isCritical ? rgba(255, 82, 82) : rgba(255, 170, 60)
             activeHwEventBadge = isCritical ? "10%" : "20%"
             activeHwEventTitle = isCritical
-                ? L("Baterai Kritis • 10% ⚠", "Critical Battery • 10% ⚠", "バッテリー残量わずか • 10% ⚠", "배터리 매우 부족 • 10% ⚠")
-                : L("Baterai Lemah • 20% 🔋", "Low Battery • 20% 🔋", "バッテリー残量低下 • 20% 🔋", "배터리 부족 • 20% 🔋")
+                ? L("Baterai Kritis • 10%!", "Critical Battery • 10%!", "バッテリー残量わずか • 10%!", "배터리 매우 부족 • 10%!")
+                : L("Baterai Lemah • 20% ♥", "Low Battery • 20% ♥", "バッテリー残量低下 • 20% ♥", "배터리 부족 • 20% ♥")
             activeHwEventSub = isCritical
-                ? L("Segera colok charger sekarang juga~ ⚠", "Plug in the charger right now~ ⚠", "今すぐ充電してください⚠", "지금 바로 충전하세요⚠")
-                : L("Colok charger sebentar lagi yaa~ 🔋", "Plug in the charger soon~ 🔋", "もうすぐ充電してね~ 🔋", "곧 충전하세요~ 🔋")
-            spawnColoredBurst(color: activeHwEventColor, symbol: isCritical ? "⚠" : "🔋", count: isCritical ? 9 : 7)
+                ? L("Segera colok charger sekarang juga~!", "Plug in the charger right now~!", "今すぐ充電してください!", "지금 바로 충전하세요!")
+                : L("Colok charger sebentar lagi yaa~ ♥", "Plug in the charger soon~ ♥", "もうすぐ充電してね~ ♥", "곧 충전하세요~ ♥")
+            spawnColoredBurst(color: activeHwEventColor, symbol: isCritical ? "⚡" : "♥", count: isCritical ? 9 : 7)
         case .none:
             break
         }

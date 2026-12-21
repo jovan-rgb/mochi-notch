@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.17.0")]
+[assembly: AssemblyVersion("1.12.18.0")]
 
 namespace MochiNotch
 {
@@ -970,7 +970,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.17";
+        public const string AppVersionString = "1.12.18";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -1842,11 +1842,11 @@ namespace MochiNotch
             prvBtOff.Click += (s, e) => TriggerHardwareEventToast(HardwareEventKind.BluetoothDisconnected, "Wireless Audio");
             animPreviewMenu.DropDownItems.Add(prvBtOff);
 
-            ToolStripMenuItem prvBatt20 = new ToolStripMenuItem(L("🔋 Baterai Lemah (20%)", "🔋 Low Battery (20%)", "🔋 バッテリー残量低下 (20%)", "🔋 배터리 부족 (20%)"));
+            ToolStripMenuItem prvBatt20 = new ToolStripMenuItem(L("♥ Baterai Lemah (20%)", "♥ Low Battery (20%)", "♥ バッテリー残量低下 (20%)", "♥ 배터리 부족 (20%)"));
             prvBatt20.Click += (s, e) => TriggerHardwareEventToast(HardwareEventKind.BatteryLow, "20");
             animPreviewMenu.DropDownItems.Add(prvBatt20);
 
-            ToolStripMenuItem prvBatt10 = new ToolStripMenuItem(L("⚠ Baterai Kritis (10%)", "⚠ Critical Battery (10%)", "⚠ バッテリー残量わずか (10%)", "⚠ 배터리 매우 부족 (10%)"));
+            ToolStripMenuItem prvBatt10 = new ToolStripMenuItem(L("▲ Baterai Kritis (10%)", "! Critical Battery (10%)", "! バッテリー残量わずか (10%)", "! 배터리 매우 부족 (10%)"));
             prvBatt10.Click += (s, e) => TriggerHardwareEventToast(HardwareEventKind.BatteryLow, "10");
             animPreviewMenu.DropDownItems.Add(prvBatt10);
 
@@ -4010,10 +4010,10 @@ namespace MochiNotch
                 lowBatt10Notified = true;
                 lowBatt20Notified = true;
                 pendingLowBatteryDetail = L(
-                    "Baterai kritis • " + batteryPercent + "%! Segera colok charger sekarang juga~ ⚠",
-                    "Critical battery • " + batteryPercent + "%! Plug in the charger right now~ ⚠",
-                    "バッテリー残量わずかです • " + batteryPercent + "%！今すぐ充電してください⚠",
-                    "배터리 매우 부족 • " + batteryPercent + "%! 지금 바로 충전하세요⚠");
+                    "Baterai kritis • " + batteryPercent + "%! Segera colok charger sekarang juga~!",
+                    "Critical battery • " + batteryPercent + "%! Plug in the charger right now~!",
+                    "バッテリー残量わずかです • " + batteryPercent + "%！今すぐ充電してください!",
+                    "배터리 매우 부족 • " + batteryPercent + "%! 지금 바로 충전하세요!");
                 return;
             }
 
@@ -4021,10 +4021,10 @@ namespace MochiNotch
             {
                 lowBatt20Notified = true;
                 pendingLowBatteryDetail = L(
-                    "Baterai lemah • " + batteryPercent + "% — colok charger sebentar lagi yaa~ 🔋",
-                    "Low battery • " + batteryPercent + "% — plug in the charger soon~ 🔋",
-                    "バッテリー残量低下 • " + batteryPercent + "% — もうすぐ充電してね~ 🔋",
-                    "배터리 부족 • " + batteryPercent + "% — 곧 충전하세요~ 🔋");
+                    "Baterai lemah • " + batteryPercent + "% — colok charger sebentar lagi yaa~ ♥",
+                    "Low battery • " + batteryPercent + "% — plug in the charger soon~ ♥",
+                    "バッテリー残量低下 • " + batteryPercent + "% — もうすぐ充電してね~ ♥",
+                    "배터리 부족 • " + batteryPercent + "% — 곧 충전하세요~ ♥");
             }
         }
 
@@ -9034,12 +9034,12 @@ namespace MochiNotch
                     activeHwEventColor = isCritical ? Color.FromArgb(255, 82, 82) : Color.FromArgb(255, 170, 60);
                     activeHwEventBadge = isCritical ? "10%" : "20%";
                     activeHwEventTitle = isCritical
-                        ? L("Baterai Kritis • 10% ⚠", "Critical Battery • 10% ⚠", "バッテリー残量わずか • 10% ⚠", "배터리 매우 부족 • 10% ⚠")
-                        : L("Baterai Lemah • 20% 🔋", "Low Battery • 20% 🔋", "バッテリー残量低下 • 20% 🔋", "배터리 부족 • 20% 🔋");
+                        ? L("Baterai Kritis • 10%!", "Critical Battery • 10%!", "バッテリー残量わずか • 10%!", "배터리 매우 부족 • 10%!")
+                        : L("Baterai Lemah • 20% ♥", "Low Battery • 20% ♥", "バッテリー残量低下 • 20% ♥", "배터리 부족 • 20% ♥");
                     activeHwEventSub = isCritical
-                        ? L("Segera colok charger sekarang juga~ ⚠", "Plug in the charger right now~ ⚠", "今すぐ充電してください⚠", "지금 바로 충전하세요⚠")
-                        : L("Colok charger sebentar lagi yaa~ 🔋", "Plug in the charger soon~ 🔋", "もうすぐ充電してね~ 🔋", "곧 충전하세요~ 🔋");
-                    SpawnColoredBurst(activeHwEventColor, isCritical ? "⚠" : "🔋", isCritical ? 9 : 7);
+                        ? L("Segera colok charger sekarang juga~!", "Plug in the charger right now~!", "今すぐ充電してください!", "지금 바로 충전하세요!")
+                        : L("Colok charger sebentar lagi yaa~ ♥", "Plug in the charger soon~ ♥", "もうすぐ充電してね~ ♥", "곧 충전하세요~ ♥");
+                    SpawnColoredBurst(activeHwEventColor, isCritical ? "⚡" : "♥", isCritical ? 9 : 7);
                     break;
             }
 
