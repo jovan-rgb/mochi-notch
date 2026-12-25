@@ -18,7 +18,7 @@ import Darwin
 // - Built-in GitHub Releases OTA Auto-Updater (MochiNotch-macOS.zip)
 // ============================================================================
 
-let AppVersionString = "1.12.18"
+let AppVersionString = "1.12.19"
 let GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest"
 let GitHubFallbackMacZipUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch-macOS.zip"
 
@@ -2885,9 +2885,19 @@ final class MochiNotchController: NSObject {
         guard let j = wxHttpJson(urlStr), let cur = j["current"] as? [String: Any],
               let temp = (cur["temperature_2m"] as? NSNumber)?.doubleValue else { return }
 
+        // v1.12.19: never publish an unknown/missing weather code ('-1' used to render as
+        // permanent cloudiness). Keep the last valid condition instead.
+        guard let codeNum = cur["weather_code"] as? NSNumber else { return }
+        let parsedCode = Int(codeNum.doubleValue.rounded())
+        guard parsedCode >= 0 else { return }
+
         weatherTempC = CGFloat(temp)
-        weatherCode = Int((cur["weather_code"] as? NSNumber)?.doubleValue ?? -1)
-        weatherCloudCover = Int((cur["cloud_cover"] as? NSNumber)?.doubleValue ?? -1)
+        weatherCode = parsedCode
+        if let cloudNum = cur["cloud_cover"] as? NSNumber {
+            weatherCloudCover = Int(cloudNum.doubleValue.rounded())
+        } else {
+            weatherCloudCover = inferCloudCoverFromCode(parsedCode)
+        }
         weatherIsDay = ((cur["is_day"] as? NSNumber)?.doubleValue ?? 1) > 0.5
 
         var maxProb = -1
@@ -2896,7 +2906,26 @@ final class MochiNotchController: NSObject {
            let times = hourly["time"] as? [String] {
             let curTime = (cur["time"] as? String) ?? ""
             var idx = 0
-            for (i, t) in times.enumerated() where t == curTime { idx = i; break }
+            // Current timestamps use 15-minute steps (07:15) while hourly entries are on the
+            // hour (07:00), so floor to the hour before exact matching (v1.12.19).
+            if !curTime.isEmpty {
+                let hourPrefix = curTime.count >= 13 ? String(curTime.prefix(13)) : curTime
+                var found: Int? = nil
+                for (i, t) in times.enumerated() where t == curTime { found = i; break }
+                if found == nil && hourPrefix != curTime {
+                    // hourPrefix is "yyyy-MM-ddTHH" (13 chars): match the hourly entry in that hour.
+                    for (i, t) in times.enumerated() where t.count >= 13 && String(t.prefix(13)) == hourPrefix { found = i; break }
+                }
+                if let f = found {
+                    idx = f
+                } else {
+                    var bestDist = Int.max
+                    for (i, t) in times.enumerated() {
+                        let dist = abs(t.compare(curTime))
+                        if dist < bestDist { bestDist = dist; idx = i }
+                    }
+                }
+            }
             if let probs = hourly["precipitation_probability"] as? [Any] {
                 for k in idx..<min(idx + 3, probs.count) {
                     if let pn = probs[k] as? NSNumber {
@@ -2950,6 +2979,17 @@ final class MochiNotchController: NSObject {
                 "曇り空です（雲量\(cc)%）— 雨の可能性も、注意してね~ ☁",
                 "흐린 하늘입니다 (구름량 \(cc)%) — 비가 올 수 있으니 조심하세요~ ☁") + citySuffix
         }
+    }
+
+    private func inferCloudCoverFromCode(_ code: Int) -> Int {
+        if code == 0 { return 5 }
+        if code == 1 { return 20 }
+        if code == 2 { return 50 }
+        if code == 3 || code == 45 || code == 48 { return 100 }
+        if code == 95 || code == 96 || code == 99 { return 90 }
+        if isRainWeatherCode(code) { return 85 }
+        if code == 71 || code == 73 || code == 75 || code == 77 || code == 85 || code == 86 { return 80 }
+        return 50
     }
 
     private func weatherConditionText() -> String {

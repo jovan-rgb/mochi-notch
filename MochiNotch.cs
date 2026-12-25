@@ -22,7 +22,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MochiNotch - Cute Windows Notch")]
 [assembly: AssemblyDescription("Cute Dynamic Island, Kawaii Pet, Synced Lyrics, File Shelf & OTA Widget for Windows")]
 [assembly: AssemblyProduct("MochiNotch")]
-[assembly: AssemblyVersion("1.12.18.0")]
+[assembly: AssemblyVersion("1.12.19.0")]
 
 namespace MochiNotch
 {
@@ -970,7 +970,7 @@ namespace MochiNotch
         private bool autoRunAtStartup = true;
 
         // GitHub Releases OTA Auto-Updater
-        public const string AppVersionString = "1.12.18";
+        public const string AppVersionString = "1.12.19";
         private const string GitHubLatestApiUrl = "https://api.github.com/repos/jovan-rgb/mochi-notch/releases/latest";
         private const string GitHubFallbackExeUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotch.exe";
         private const string GitHubFallbackSetupUrl = "https://github.com/jovan-rgb/mochi-notch/releases/latest/download/MochiNotchSetup.exe";
@@ -10342,6 +10342,52 @@ namespace MochiNotch
             return double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
         }
 
+        // Extracts one top-level JSON object (e.g. "current":{...}) by brace matching, so scalar
+        // weather fields are read from the current-conditions block instead of the first textual
+        // match anywhere in the document (which could be a *_units label or an hourly value).
+        private static string WxExtractObjectBlock(string json, string key)
+        {
+            if (string.IsNullOrEmpty(json)) return "";
+            string needle = "\"" + key + "\":{";
+            int start = json.IndexOf(needle, StringComparison.Ordinal);
+            if (start < 0) return "";
+            int objStart = start + needle.Length - 1;
+            int depth = 0;
+            bool inString = false;
+            bool escaped = false;
+            for (int i = objStart; i < json.Length; i++)
+            {
+                char ch = json[i];
+                if (inString)
+                {
+                    if (escaped) escaped = false;
+                    else if (ch == '\\') escaped = true;
+                    else if (ch == '"') inString = false;
+                    continue;
+                }
+                if (ch == '"') inString = true;
+                else if (ch == '{') depth++;
+                else if (ch == '}')
+                {
+                    depth--;
+                    if (depth == 0) return json.Substring(objStart, i - objStart + 1);
+                }
+            }
+            return "";
+        }
+
+        private static int InferCloudCoverFromCode(int code)
+        {
+            if (code == 0) return 5;
+            if (code == 1) return 20;
+            if (code == 2) return 50;
+            if (code == 3 || code == 45 || code == 48) return 100;
+            if (code == 95 || code == 96 || code == 99) return 90;
+            if (IsRainWeatherCode(code)) return 85;
+            if (code == 71 || code == 73 || code == 75 || code == 77 || code == 85 || code == 86) return 80;
+            return 50;
+        }
+
         private static List<double?> WxJsonNumberArray(string json, string key)
         {
             List<double?> result = new List<double?>();
@@ -10463,14 +10509,19 @@ namespace MochiNotch
                 string json = HttpGetStringWx(url);
                 if (string.IsNullOrEmpty(json)) return;
 
+                string currentBlock = WxExtractObjectBlock(json, "current");
+                string parseScope = !string.IsNullOrEmpty(currentBlock) ? currentBlock : json;
+
                 double temp;
-                if (!WxJsonDouble(json, "temperature_2m", out temp)) return;
+                if (!WxJsonDouble(parseScope, "temperature_2m", out temp)) return;
                 double codeD;
-                int code = WxJsonDouble(json, "weather_code", out codeD) ? (int)Math.Round(codeD) : -1;
+                int code = WxJsonDouble(parseScope, "weather_code", out codeD) ? (int)Math.Round(codeD) : -1;
+                if (code < 0) return; // never publish an unknown condition as permanent cloudiness
+
                 double cloudD;
-                int cloud = WxJsonDouble(json, "cloud_cover", out cloudD) ? (int)Math.Round(cloudD) : -1;
+                int cloud = WxJsonDouble(parseScope, "cloud_cover", out cloudD) ? (int)Math.Round(cloudD) : InferCloudCoverFromCode(code);
                 double isDayD = 1.0;
-                WxJsonDouble(json, "is_day", out isDayD);
+                WxJsonDouble(parseScope, "is_day", out isDayD);
 
                 weatherTempC = (float)temp;
                 weatherCode = code;
@@ -10484,11 +10535,40 @@ namespace MochiNotch
                     List<double?> probs = WxJsonNumberArray(json, "precipitation_probability");
                     List<int> codes = WxJsonIntArray(json, "weather_code");
                     List<string> times = WxJsonStringArray(json, "time");
-                    string curTime = WxJsonString(json, "time");
+                    string curTime = WxJsonString(parseScope, "time");
                     int idx = 0;
-                    for (int i = 0; i < times.Count; i++)
+                    if (times.Count > 0 && !string.IsNullOrEmpty(curTime))
                     {
-                        if (times[i] == curTime) { idx = i; break; }
+                        // Current timestamps use 15-minute steps (e.g. 07:15) while hourly entries
+                        // are on the hour (07:00), so floor to the hour before exact matching.
+                        string hourPrefix = curTime.Length >= 13 ? curTime.Substring(0, 13) : curTime;
+                        int found = -1;
+                        for (int i = 0; i < times.Count; i++)
+                        {
+                            if (times[i] == curTime) { found = i; break; }
+                        }
+                        if (found < 0 && hourPrefix != curTime)
+                        {
+                            // hourPrefix is "yyyy-MM-ddTHH" (13 chars): match the hourly entry in that hour.
+                            for (int i = 0; i < times.Count; i++)
+                            {
+                                if (times[i].Length >= 13 && times[i].Substring(0, 13) == hourPrefix) { found = i; break; }
+                            }
+                        }
+                        if (found >= 0) idx = found;
+                        else
+                        {
+                            int bestDist = int.MaxValue;
+                            for (int i = 0; i < times.Count; i++)
+                            {
+                                int dist = Math.Abs(string.Compare(times[i], curTime, StringComparison.Ordinal));
+                                if (dist < bestDist)
+                                {
+                                    bestDist = dist;
+                                    idx = i;
+                                }
+                            }
+                        }
                     }
                     for (int k = idx; k < Math.Min(idx + 3, probs.Count); k++)
                     {
