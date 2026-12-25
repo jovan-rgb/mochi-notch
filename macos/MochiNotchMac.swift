@@ -2921,7 +2921,16 @@ final class MochiNotchController: NSObject {
                 } else {
                     var bestDist = Int.max
                     for (i, t) in times.enumerated() {
-                        let dist = abs(t.compare(curTime))
+                        var dist = 0
+                        let ta = Array(t.utf8)
+                        let cb = Array(curTime.utf8)
+                        let n = max(ta.count, cb.count)
+                        for k in 0..<n {
+                            let av = k < ta.count ? Int(ta[k]) : 0
+                            let bv = k < cb.count ? Int(cb[k]) : 0
+                            if av != bv { dist = abs(av - bv) + (n - k); break }
+                            if k == n - 1 { dist = 0 }
+                        }
                         if dist < bestDist { bestDist = dist; idx = i }
                     }
                 }
